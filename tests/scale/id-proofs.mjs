@@ -171,5 +171,33 @@ const other = sql(`select s.id from students s where s.branch_id <> '${branch}' 
 r = await call({ action: "get_id_proof_status", studentId: other }, staff1);
 ok(r.status === 403, `another branch's student refused: ${said(r)}`);
 
+console.log("\n-- 11. a sign-up's photos never replace photos on file, and only go to the phone that sent them");
+// A returning student (photos on file, membership ended) signs up again with new photos and a
+// staff member approves it: the photos on file stay, the sign-up's go with the sign-up.
+const p4 = rnd();
+await reg(p4, { idFront: dataUrl(BACK), idBack: dataUrl(BACK) });
+const st4 = sql(`select id from students where phone = '${p4}'`);
+await call({ action: "delete_membership", membershipId: sql(`select id from memberships where student_id = '${st4}' and is_active`), paymentMode: "cash", reason: "id proof test" }, owner);
+const onFile4 = sql(`select string_agg(id::text, ',' order by side) from id_proofs where student_id = '${st4}' and replaced_at is null`);
+r = await signup(p4, { idFront: dataUrl(FRONT), idBack: dataUrl(FRONT) });
+const su4 = sql(`select id from signup_requests where phone = '${p4}'`);
+await call({ action: "claim_signup_request", id: su4 }, staff1);
+r = await reg(p4, { signupId: su4 });
+ok(r.status === 200, `staff register the returning student from the sign-up: ${said(r)}`);
+ok(sql(`select string_agg(id::text, ',' order by side) from id_proofs where student_id = '${st4}' and replaced_at is null`) === onFile4
+  && sql(`select count(*) from id_proofs where student_id = '${st4}'`) === "2",
+  "the photos on file are still the current ones (nothing replaced by staff)");
+ok(sql(`select count(*) from id_proofs where signup_request_id = '${su4}'`) === "0", "the sign-up's photos went with the sign-up");
+// Staff change the phone in the form: the sign-up's photos must not land on another person.
+const p5 = rnd();
+await signup(p5, { idFront: dataUrl(BACK), idBack: dataUrl(BACK) });
+const su5 = sql(`select id from signup_requests where phone = '${p5}'`);
+await call({ action: "claim_signup_request", id: su5 }, staff1);
+const p6 = rnd();
+r = await reg(p6, { signupId: su5 });
+ok(r.status === 400 && /different from the one on the sign-up/.test(r.body.error ?? ""), `another phone with the sign-up's photos refused: ${said(r)}`);
+ok(sql(`select count(*) from students where phone = '${p6}'`) === "0" && sql(`select count(*) from id_proofs where signup_request_id = '${su5}'`) === "2",
+  "nothing written; the photos stay with the sign-up");
+
 console.log(`\nResult: ${fails ? fails + " FAIL" : "all PASS"}`);
 process.exit(fails ? 1 : 0);

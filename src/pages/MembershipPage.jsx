@@ -1389,6 +1389,7 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
               <p style={{ fontSize: '0.8rem', color: '#4ade80', fontWeight: 600 }}>Sent by the student with sign-up #{activeSignup.ref}</p>
               <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.25rem 0 0.45rem' }}>
                 Check that the photos match the student before you create the membership.
+                {studentHasId && ' This student already has photos on file: those are kept, and only the owner or admin can replace them from the profile.'}
               </p>
               <button type="button" className="btn btn-ghost" style={{ fontSize: '0.78rem', padding: '0.3rem 0.7rem' }} onClick={viewSignupId} disabled={idViewBusy}>
                 {idViewBusy ? 'Opening…' : 'View Aadhaar photos'}

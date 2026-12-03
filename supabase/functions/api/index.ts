@@ -2270,8 +2270,10 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       // SSP: registering from a self sign-up. This staff member must hold its lock (Approve
       // took it), so only one Register or Deny can ever succeed for one sign-up (C3). Checked
       // before anything is written; the sign-up is deleted only once the membership exists.
+      let signupPhone: string | null = null;
       if (signupId) {
-        const { data: su } = await db.from("signup_requests").select("id, branch_id").eq("id", signupId).maybeSingle();
+        const { data: su } = await db.from("signup_requests").select("id, branch_id, phone").eq("id", signupId).maybeSingle();
+        signupPhone = su?.phone ?? null;
         if (!su) return err("This sign-up was already handled by someone else (or has expired). Clear the form and check before registering.", 409);
         if (su.branch_id !== branchId) return err("This sign-up belongs to another branch. Switch to that branch to register it.");
         if (!(await claimSignup(db, signupId, staff.id))) return err(await signupBusyMessage(db, signupId), 409);
@@ -2308,11 +2310,18 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const idGiven = !!(idImages.front || idImages.back);
       if (idGiven && !(idImages.front && idImages.back)) return err("Add photos of both the front and back of the Aadhaar card");
       const signupIdSides = signupId ? await idProofSides(db, { signupId }) : null;
-      const signupHasId = !!(signupIdSides?.front && signupIdSides?.back);
       const studentIdSides = dupStudent ? await idProofSides(db, { studentId: dupStudent.id }) : null;
       const studentHasId = !!(studentIdSides?.front && studentIdSides?.back);
+      const studentHasAnyId = !!(studentIdSides?.front || studentIdSides?.back);
+      // A sign-up's photos are used only for the person who sent them (same phone), and never
+      // to replace photos already on file: replacing is the owner/admin's own step on the
+      // profile. A returning student's photos on file stay; the sign-up's go with the sign-up.
+      const signupHasId = !!(signupIdSides?.front && signupIdSides?.back) && !studentHasAnyId;
+      if (signupHasId && phone !== signupPhone) {
+        return err("The phone number is different from the one on the sign-up, so its Aadhaar photos can't be used. Put the phone back, or Deny the sign-up and register the student without it.");
+      }
       if (idGiven && signupHasId) return err("This sign-up already has the student's Aadhaar photos. Remove the photos you added in the form.");
-      if (idGiven && (studentIdSides?.front || studentIdSides?.back) && !isOwnerOrAdmin(staff)) {
+      if (idGiven && studentHasAnyId && !isOwnerOrAdmin(staff)) {
         return err("This student already has Aadhaar photos on file. Only the owner or admin can replace them.", 403);
       }
       if (!idGiven && !signupHasId && !studentHasId) return err("Add photos of the front and back of the student's Aadhaar card");
