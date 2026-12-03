@@ -924,6 +924,137 @@ async function signupBusyMessage(db: ReturnType<typeof adminClient>, id: string)
   return `This sign-up is being handled by ${who?.display_name || who?.username || "another staff member"}.`;
 }
 
+// ─── ID proof (Aadhaar) photos, migration 056 ───
+// Front and back, images only, at most 1 MB each. The browser shrinks the photo before it is
+// sent; the api trusts nothing it is told and checks the bytes themselves. Seeing a photo:
+// the staff member approving a waiting sign-up, and the owner/admin for a student. Replacing
+// a student's photo: owner/admin only (the old one is kept). Every view is logged.
+const ID_PROOF_MAX_BYTES = 1024 * 1024;
+type IdImage = { mime: string; bytes: Uint8Array };
+type IdSide = "front" | "back";
+type IdOwner = { studentId: string } | { signupId: string };
+
+function sniffImageType(b: Uint8Array): string | null {
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b.length >= 8 && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((v, i) => b[i] === v)) return "image/png";
+  const ascii = (from: number, to: number) => String.fromCharCode(...b.subarray(from, to));
+  if (b.length >= 12 && ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+// A photo as sent by the page: a data URL (or bare base64). null when the field is empty.
+function parseIdImage(v: unknown, side: IdSide): IdImage | { error: string } | null {
+  if (v == null || v === "") return null;
+  const unreadable = { error: `The ${side} photo of the Aadhaar card could not be read. Choose the photo again.` };
+  if (typeof v !== "string") return unreadable;
+  const m = /^data:[^,]*;base64,/.exec(v);
+  const b64 = (m ? v.slice(m[0].length) : v).replace(/\s/g, "");
+  const tooBig = { error: `The ${side} photo is larger than 1 MB. Take the photo again or choose a smaller one.` };
+  // Refuse before decoding anything: base64 is 4 characters per 3 bytes.
+  if (b64.length > Math.ceil(ID_PROOF_MAX_BYTES / 3) * 4) return tooBig;
+  let bin: string;
+  try { bin = atob(b64); } catch { return unreadable; }
+  if (!bin.length) return unreadable;
+  if (bin.length > ID_PROOF_MAX_BYTES) return tooBig;
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const mime = sniffImageType(bytes);
+  if (!mime) return { error: `The ${side} photo must be an image (JPEG, PNG or WebP).` };
+  return { mime, bytes };
+}
+
+// Both sides from a request (fields idFront and idBack); either may be missing.
+function parseIdImages(p: Record<string, unknown>): { front: IdImage | null; back: IdImage | null } | { error: string } {
+  const front = parseIdImage(p.idFront, "front");
+  if (front && "error" in front) return front;
+  const back = parseIdImage(p.idBack, "back");
+  if (back && "error" in back) return back;
+  return { front, back };
+}
+
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+// bytea goes to and from PostgREST as "\x" followed by hex.
+function toByteaHex(b: Uint8Array): string {
+  const out = new Array<string>(b.length);
+  for (let i = 0; i < b.length; i++) out[i] = HEX[b[i]];
+  return "\\x" + out.join("");
+}
+function byteaHexToBase64(hex: string): string {
+  const h = hex.startsWith("\\x") ? hex.slice(2) : hex;
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < h.length; i += CHUNK * 2) {
+    const part = h.slice(i, i + CHUNK * 2);
+    const codes = new Array<number>(part.length / 2);
+    for (let j = 0; j < codes.length; j++) codes[j] = parseInt(part.substr(j * 2, 2), 16);
+    bin += String.fromCharCode(...codes);
+  }
+  return btoa(bin);
+}
+
+async function saveIdImages(db: ReturnType<typeof adminClient>, owner: IdOwner, staffId: string | null, front: IdImage | null, back: IdImage | null) {
+  const { error } = await db.rpc("id_proof_save", {
+    p_student_id: "studentId" in owner ? owner.studentId : null,
+    p_signup_id: "signupId" in owner ? owner.signupId : null,
+    p_staff_id: staffId,
+    p_front_mime: front?.mime ?? null, p_front: front ? toByteaHex(front.bytes) : null,
+    p_back_mime: back?.mime ?? null, p_back: back ? toByteaHex(back.bytes) : null,
+  });
+  if (error) {
+    console.error("id_proof_save failed:", error.message);
+    throw new Error("The Aadhaar photos could not be saved. Please try again.");
+  }
+}
+
+// Which sides are on file right now (the image bytes are not read).
+async function idProofSides(db: ReturnType<typeof adminClient>, owner: IdOwner) {
+  // paging-ok: at most 2 rows, one current photo per side (unique index, migration 056)
+  const base = db.from("id_proofs").select("side, size_bytes, created_at, uploaded_by_staff_id, staff:uploaded_by_staff_id(display_name, username)");
+  const { data, error } = "studentId" in owner
+    ? await base.eq("student_id", owner.studentId).is("replaced_at", null)
+    : await base.eq("signup_request_id", owner.signupId);
+  if (error) throw new Error(error.message);
+  type Row = { side: IdSide; size_bytes: number; created_at: string; uploaded_by_staff_id: string | null; staff: { display_name: string | null; username: string } | null };
+  const rows = (data ?? []) as unknown as Row[];
+  const pick = (side: IdSide) => {
+    const r = rows.find((x) => x.side === side);
+    return r ? {
+      uploadedAt: r.created_at, sizeBytes: r.size_bytes,
+      uploadedBy: r.uploaded_by_staff_id ? (r.staff?.display_name || r.staff?.username || "staff") : "the student (sign-up link)",
+    } : null;
+  };
+  return { front: pick("front"), back: pick("back") };
+}
+
+// The current photos as data URLs, for the viewer.
+async function idProofImages(db: ReturnType<typeof adminClient>, owner: IdOwner) {
+  // paging-ok: at most 2 rows, one current photo per side (unique index, migration 056)
+  const base = db.from("id_proofs").select("side, mime_type, image");
+  const { data, error } = "studentId" in owner
+    ? await base.eq("student_id", owner.studentId).is("replaced_at", null)
+    : await base.eq("signup_request_id", owner.signupId);
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as { side: IdSide; mime_type: string; image: string }[];
+  const url = (side: IdSide) => {
+    const r = rows.find((x) => x.side === side);
+    return r ? `data:${r.mime_type};base64,${byteaHexToBase64(r.image)}` : null;
+  };
+  return { front: url("front"), back: url("back") };
+}
+
+async function logIdProofView(db: ReturnType<typeof adminClient>, staff: StaffRow, owner: IdOwner, context: "approval" | "profile") {
+  const { error } = await db.from("id_proof_views").insert({
+    student_id: "studentId" in owner ? owner.studentId : null,
+    signup_request_id: "signupId" in owner ? owner.signupId : null,
+    viewed_by_staff_id: staff.id, viewer_name: staff.display_name || staff.username, viewer_role: staff.role, context,
+  });
+  // No log, no photo: a view that cannot be recorded is refused.
+  if (error) {
+    console.error("id_proof_views insert failed:", error.message);
+    throw new Error("The ID photo could not be opened right now. Please try again.");
+  }
+}
+
 async function recordPayout(db: ReturnType<typeof adminClient>, row: Record<string, unknown>) {
   const { error } = await db.from("payouts").insert(row);
   if (error) {
@@ -1322,6 +1453,9 @@ Deno.serve(async (req) => {
       if (String(payload.website ?? "").trim()) return json({ ok: true, ref: newSignupRef() });
       const v = validateSignupFields(payload);
       if ("error" in v) return err(v.error);
+      const ids = parseIdImages(payload);
+      if ("error" in ids) return err(ids.error);
+      if (!ids.front || !ids.back) return err("Please add photos of the front and back of your Aadhaar card");
 
       await purgeExpiredSignups(db);
       const fields = {
@@ -1342,6 +1476,11 @@ Deno.serve(async (req) => {
           .or(`claimed_by_staff_id.is.null,claimed_at.lt.${cutoff}`)
           .select("id");
         if (!updated?.length) return err(busy, 409);
+        try {
+          await saveIdImages(db, { signupId: existing.id }, null, ids.front, ids.back);
+        } catch (e) {
+          return err(e instanceof Error ? e.message : "Your photos could not be saved. Please try again.", 500);
+        }
         return json({ ok: true, ref: existing.ref_code, updated: true });
       };
       const resubmitted = await updateExisting();
@@ -1355,8 +1494,17 @@ Deno.serve(async (req) => {
 
       for (let attempt = 0; attempt < 5; attempt++) {
         const ref = newSignupRef();
-        const { error: insErr } = await db.from("signup_requests").insert({ branch_id: signupBranch.id, ref_code: ref, ...fields });
+        const { data: inserted, error: insErr } = await db.from("signup_requests").insert({ branch_id: signupBranch.id, ref_code: ref, ...fields }).select("id");
         if (!insErr) {
+          // The photos are part of the sign-up: if they can't be stored, the sign-up is taken
+          // back out (its photo rows go with it) and the student is asked to send it again.
+          const signupId = inserted?.[0]?.id as string;
+          try {
+            await saveIdImages(db, { signupId }, null, ids.front, ids.back);
+          } catch (e) {
+            await db.from("signup_requests").delete().eq("id", signupId);
+            return err(e instanceof Error ? e.message : "Your photos could not be saved. Please try again.", 500);
+          }
           // Popup for that branch's staff and the owner, through the same tagged-message path
           // as website enquiries. Only the last 4 digits of the phone go into chat.
           await db.from("messages").insert({
@@ -1800,9 +1948,12 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         .eq("student_id", data.id).eq("is_active", false)
         .order("end_date", { ascending: false }).limit(1);
       const lastPast = pastMems?.[0] ?? null;
+      const idSides = await idProofSides(db, { studentId: data.id });
       return json({
         student: {
           ...data,
+          has_id_proof: !!(idSides.front && idSides.back),
+          has_any_id_proof: !!(idSides.front || idSides.back),
           active_membership: membership ?? null,
           is_member: !!membership,
           active_branch_name: (membership?.branches as { name: string } | null)?.name ?? null,
@@ -1949,6 +2100,14 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
           }
         }
       }
+      // Which waiting sign-ups carry both Aadhaar photos (sent before 056 they have none).
+      const withIdSides = new Map<string, number>();
+      if (list.length) {
+        const { data: proofRows } = await allRowsIn(list.map((r) => r.id), (p) => db.from("id_proofs").select("signup_request_id").in("signup_request_id", p));
+        for (const pr of (proofRows ?? []) as { signup_request_id: string }[]) {
+          withIdSides.set(pr.signup_request_id, (withIdSides.get(pr.signup_request_id) ?? 0) + 1);
+        }
+      }
       const cutoffMs = Date.parse(signupClaimCutoff());
       return json({
         requests: list.map((r) => {
@@ -1960,6 +2119,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
             handledBy: claimActive ? (r.staff?.display_name || r.staff?.username || "another staff member") : null,
             handledByMe: claimActive && r.claimed_by_staff_id === staff.id,
             activeMember: members.get(r.phone) ?? null,
+            hasIdProof: (withIdSides.get(r.id) ?? 0) >= 2,
           };
         }),
       });
@@ -1979,10 +2139,12 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       if (action === "claim_signup_request") {
         const claimed = await claimSignup(db, id, staff.id);
         if (!claimed) return err(await signupBusyMessage(db, id), 409);
+        const sides = await idProofSides(db, { signupId: claimed.id });
         return json({
           request: {
             id: claimed.id, branchId: claimed.branch_id, ref: claimed.ref_code, name: claimed.name, phone: claimed.phone,
             emergencyContact: claimed.emergency_contact, course: claimed.course, referralSource: claimed.referral_source,
+            hasIdProof: !!(sides.front && sides.back),
           },
         });
       }
@@ -2024,6 +2186,71 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         return json({ code: now?.signup_code ?? null });
       }
       return err("Could not create a link. Try again.", 500);
+    }
+
+    // ─── ID proof (Aadhaar) photos, migration 056 ───
+    // A waiting sign-up's photos: only to the staff member who is approving it right now
+    // (holds its lock, taken by Approve). Logged as an approval view.
+    if (action === "get_signup_id_proof") {
+      const { id } = payload;
+      const { data: su } = await db.from("signup_requests").select("id, branch_id, claimed_by_staff_id, claimed_at").eq("id", id).maybeSingle();
+      if (!su) return err("This sign-up was already handled by someone else (or has expired).", 409);
+      if (!requireBranch(staff, su.branch_id)) return err("Branch access denied", 403);
+      const mine = su.claimed_by_staff_id === staff.id && !!su.claimed_at && Date.parse(su.claimed_at) >= Date.parse(signupClaimCutoff());
+      if (!mine) return err("Press Approve on this sign-up to see its Aadhaar photos.", 403);
+      const images = await idProofImages(db, { signupId: su.id });
+      if (!images.front && !images.back) return err("This sign-up has no Aadhaar photos. Add them in the registration form.", 404);
+      await logIdProofView(db, staff, { signupId: su.id }, "approval");
+      return json(images);
+    }
+
+    // What is on file for a student (no photo): any staff member of the student's branch.
+    if (action === "get_id_proof_status" || action === "get_student_id_proof" || action === "save_student_id_proof" || action === "list_id_proof_views") {
+      const { studentId } = payload;
+      if (typeof studentId !== "string" || !studentId) return err("Student not found");
+      const { data: student } = await db.from("students").select("id, branch_id").eq("id", studentId).maybeSingle();
+      if (!student) return err("Student not found");
+      if (!requireBranch(staff, student.branch_id)) return err("Branch access denied", 403);
+      const owner = { studentId: student.id };
+
+      if (action === "get_id_proof_status") {
+        const sides = await idProofSides(db, owner);
+        // paging-ok: counts only (head: true)
+        const { count: replaced } = await db.from("id_proofs").select("id", { count: "exact", head: true })
+          .eq("student_id", student.id).not("replaced_at", "is", null);
+        return json({ ...sides, replacedCount: replaced ?? 0 });
+      }
+
+      // The photos themselves: owner and admin only. Logged as a profile view.
+      if (action === "get_student_id_proof") {
+        if (!isOwnerOrAdmin(staff)) return err("Only the owner or admin can see a student's Aadhaar photos.", 403);
+        const images = await idProofImages(db, owner);
+        if (!images.front && !images.back) return err("No Aadhaar photos on file for this student.", 404);
+        await logIdProofView(db, staff, owner, "profile");
+        return json(images);
+      }
+
+      // Who looked at this student's photos: the admin only (not the owner, not staff).
+      if (action === "list_id_proof_views") {
+        if (!isAdmin(staff)) return err("Only the admin can see who viewed the Aadhaar photos.", 403);
+        const { data, error } = await db.from("id_proof_views").select("viewer_name, viewer_role, context, viewed_at")
+          .eq("student_id", student.id).order("viewed_at", { ascending: false }).limit(50);
+        if (error) return err(error.message, 500);
+        return json({ views: data ?? [] });
+      }
+
+      // Add or replace. Any staff member of the branch may add a side that is missing; only
+      // the owner/admin may replace one that is on file (the old photo is kept, marked replaced).
+      // A student with nothing on file needs both sides at once.
+      const ids = parseIdImages(payload);
+      if ("error" in ids) return err(ids.error);
+      if (!ids.front && !ids.back) return err("Choose a photo of the front or back of the Aadhaar card");
+      const current = await idProofSides(db, owner);
+      const replacing = (ids.front && current.front) || (ids.back && current.back);
+      if (replacing && !isOwnerOrAdmin(staff)) return err("Only the owner or admin can replace an Aadhaar photo that is already on file.", 403);
+      if (!current.front && !current.back && (!ids.front || !ids.back)) return err("Add photos of both the front and back of the Aadhaar card");
+      await saveIdImages(db, owner, staff.id, ids.front, ids.back);
+      return json({ ok: true, ...(await idProofSides(db, owner)) });
     }
 
     if (action === "create_membership") {
@@ -2073,6 +2300,23 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         }
       }
 
+      // Aadhaar photos (056), required for every new membership. They come from the student's
+      // sign-up, or staff attach them in the form; a returning student who already has both on
+      // file needs none. Checked here, before anything is written.
+      const idImages = parseIdImages(payload);
+      if ("error" in idImages) return err(idImages.error);
+      const idGiven = !!(idImages.front || idImages.back);
+      if (idGiven && !(idImages.front && idImages.back)) return err("Add photos of both the front and back of the Aadhaar card");
+      const signupIdSides = signupId ? await idProofSides(db, { signupId }) : null;
+      const signupHasId = !!(signupIdSides?.front && signupIdSides?.back);
+      const studentIdSides = dupStudent ? await idProofSides(db, { studentId: dupStudent.id }) : null;
+      const studentHasId = !!(studentIdSides?.front && studentIdSides?.back);
+      if (idGiven && signupHasId) return err("This sign-up already has the student's Aadhaar photos. Remove the photos you added in the form.");
+      if (idGiven && (studentIdSides?.front || studentIdSides?.back) && !isOwnerOrAdmin(staff)) {
+        return err("This student already has Aadhaar photos on file. Only the owner or admin can replace them.", 403);
+      }
+      if (!idGiven && !signupHasId && !studentHasId) return err("Add photos of the front and back of the student's Aadhaar card");
+
       // Locker checks run here, before anything is written. They used to run after the
       // membership, payment and cabin were already saved, so "No lockers available" left a
       // half-registered student behind (and a retry was then blocked as a duplicate).
@@ -2101,6 +2345,23 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         emergency_contact: emergencyContact, referral_source: referralSource,
         ...(isReturningStudent ? { total_visits: 0, total_hours_studied: 0 } : {}),
       });
+
+      // The photos go onto the student before the membership is made, so a failure here
+      // leaves no membership or payment behind (a retry finds a returning student). A
+      // sign-up's photos move across now, before the sign-up row is deleted at the end.
+      if (signupHasId) {
+        const { error: attachErr } = await db.rpc("id_proof_attach_signup", { p_signup_id: signupId, p_student_id: studentId, p_staff_id: staff.id });
+        if (attachErr) {
+          console.error("id_proof_attach_signup failed:", attachErr.message);
+          return err("The Aadhaar photos from the sign-up could not be saved, so the membership was not created. Please try again.", 500);
+        }
+      } else if (idGiven) {
+        try {
+          await saveIdImages(db, { studentId }, staff.id, idImages.front, idImages.back);
+        } catch {
+          return err("The Aadhaar photos could not be saved, so the membership was not created. Please try again.", 500);
+        }
+      }
 
       // A Custom plan skips the fixed fee_config tiers entirely — staff enter a negotiated
       // monthly amount directly, plus separate weekday/weekend hour allotments (enforced at

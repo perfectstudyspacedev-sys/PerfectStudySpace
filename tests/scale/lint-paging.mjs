@@ -16,7 +16,7 @@ const src = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const GROWING = new Set(["students", "memberships", "bookings", "transactions", "payouts", "cashbacks", "overtime_sessions",
   "food_bills", "food_bill_items", "alerts", "enquiries", "enquiry_activities", "enquiry_followups", "tasks", "task_completions",
   "food_passes", "waivers", "membership_discounts", "membership_edits", "membership_holds", "membership_plan_changes",
-  "messages", "signup_requests", "login_failures", "idempotency_keys", "staff_attendance", "inventory_logs", "revenue_daily"]);
+  "messages", "signup_requests", "id_proofs", "id_proof_views", "login_failures", "idempotency_keys", "staff_attendance", "inventory_logs", "revenue_daily"]);
 const lineOf = (i) => src.slice(0, i).split("\n").length;
 const lines = src.split("\n");
 

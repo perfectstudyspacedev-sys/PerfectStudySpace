@@ -43,9 +43,11 @@ ok(asStaff.status === 403, `staff viewing: list_staff refused as before (HTTP ${
 console.log("\n-- 2 and 3. new registration starting in the future; emergency contact of a returning student");
 const branch = sql("select id from branches order by name limit 1");
 const rnd = () => "7" + String(Math.floor(Math.random() * 1e9)).padStart(9, "0");
+// New Registration needs both Aadhaar photos since migration 056 (a dummy JPEG header is enough).
+const idPhoto = `data:image/jpeg;base64,${Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]).toString("base64")}`;
 const reg = (phone, startDate, emergencyContact = rnd()) => call({ action: "create_membership", branchId: branch, name: "Future Start Test", phone,
   category: "temporary", hoursPerDay: 6, monthsPaid: 1, paymentMode: "cash", course: "Test",
-  emergencyContact, referralSource: "word_of_mouth", advanceAmount: null, startDate }, owner);
+  emergencyContact, referralSource: "word_of_mouth", advanceAmount: null, startDate, idFront: idPhoto, idBack: idPhoto }, owner);
 const p10 = rnd(), start10 = plusDays(10);
 const r10 = await reg(p10, start10);
 ok(r10.status === 200, `start today+10 accepted: HTTP ${r10.status}${r10.body.error ? ` "${r10.body.error}"` : ""}`);

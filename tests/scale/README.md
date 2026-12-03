@@ -28,6 +28,8 @@ every pull request (`.github/workflows/scale-test.yml`).
 | 4d | `duplicates.mjs` | A double-clicked payment is recorded once; simultaneous check-ins give one open session per student and per desk |
 | 4e | `login-and-cache.mjs` | Login lockout (5 failures, 15 minutes, per username and per IP); cached reads equal the original api |
 | 4f | `money-tx.mjs` | The five money actions in one database transaction each (migration 054) leave the same rows and reply as the original api's step-by-step code (twin students in the same state, amounts to the paisa); a failure half way leaves nothing; payments, top-ups and pass bills at the same moment lose nothing. `TWINS_ONLY=1` with the 054 functions hidden proves the fallback |
+| 4g | `staff-login-registration.mjs` | Last login on the Staff page; a returning student's emergency contact; a registration starting up to 60 days ahead |
+| 4h | `id-proofs.mjs` | Aadhaar photos (migration 056): both sides required, images only, 1 MB each (a 2 x 1 MB request passes the gateway); while a sign-up waits only the staff member approving it sees them, then only owner and admin; only admin sees who viewed; only owner and admin replace (the old photo kept); membership delete keeps them; the database refuses to delete a student's photos; a denied sign-up's photos go with it |
 
 ## Step 2b proofs (run by hand)
 

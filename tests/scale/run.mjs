@@ -54,6 +54,7 @@ run("4c. batch and light pollers (calls.mjs)", process.execPath, [join(here, "ca
 run("4d. duplicates: double-click payment, simultaneous check-ins (duplicates.mjs)", process.execPath, [join(here, "duplicates.mjs")]);
 run("4e. login lockout and worker cache (login-and-cache.mjs)", process.execPath, [join(here, "login-and-cache.mjs")], { env: hasOrig ? {} : { REF_FN: "none" } });
 run("4g. last login, emergency contact, future start date (staff-login-registration.mjs)", process.execPath, [join(here, "staff-login-registration.mjs")]);
+run("4h. Aadhaar photos: limits, who sees them, replace, never deleted (id-proofs.mjs)", process.execPath, [join(here, "id-proofs.mjs")]);
 if (hasOrig) run("4f. money actions: old steps vs one transaction, rollback, same-moment requests (money-tx.mjs)", process.execPath, [join(here, "money-tx.mjs")]);
 else console.log("\n=== 4f. money-tx.mjs skipped (needs the original api as apiorig)");
 

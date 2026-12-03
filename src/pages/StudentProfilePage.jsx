@@ -6,6 +6,7 @@ import { formatCurrency, formatDate, paymentModeLabel, getMultiMonthDiscount, pe
 import PaymentModeSelector, { isSplitValid } from '../components/PaymentModeSelector'
 import RenewalKindBanner from '../components/RenewalKindBanner'
 import ConfirmDialog from '../components/ConfirmDialog'
+import IdProofCard from '../components/IdProofCard'
 
 const PAYMENT_OPTIONS = [
   { value: 'cash', label: 'Cash' },
@@ -1228,6 +1229,8 @@ export default function StudentProfilePage() {
           <button type="button" className="btn btn-ghost btn-glass" style={{ width: '100%', flex: 1, maxHeight: 60 }} onClick={() => setOpenPanel('locker')}>Locker</button>
         </div>
       </div>
+
+      <IdProofCard studentId={student.id} studentName={student.name} />
 
       {/* Hold / Resume / Renew — only students who have an availed membership see this card at all */}
         {activeMem && openPanel === 'membership' && (

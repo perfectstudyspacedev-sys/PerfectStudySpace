@@ -7,6 +7,8 @@ import PaymentModeSelector, { isSplitValid } from '../components/PaymentModeSele
 import RenewalKindBanner from '../components/RenewalKindBanner'
 import PendingSignupsPanel from '../components/PendingSignupsPanel'
 import ConfirmDialog from '../components/ConfirmDialog'
+import IdPhotoPicker from '../components/IdPhotoPicker'
+import IdProofViewer from '../components/IdProofViewer'
 import { buildStudyReportMessage, validateStudyReportRange, STUDY_REPORT_MAX_DAYS, STUDY_REPORT_DEFAULT_DAYS } from '../lib/studyReport'
 import { DEV_MODE } from '../lib/devMode'
 
@@ -878,6 +880,12 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
   const [denyTarget, setDenyTarget] = useState(null)
   const activeSignupRef = useRef(null)
   const formTopRef = useRef(null)
+  // Aadhaar photos (056): required unless the sign-up brought them or the student has them on file.
+  const [idFront, setIdFront] = useState(null)
+  const [idBack, setIdBack] = useState(null)
+  const [idViewer, setIdViewer] = useState(null)
+  const [idViewError, setIdViewError] = useState('')
+  const [idViewBusy, setIdViewBusy] = useState(false)
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
   const [emergencyContact, setEmergencyContact] = useState('')
@@ -1007,6 +1015,22 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
   const clearForm = () => {
     setName(''); setPhone(''); setEmergencyContact(''); setCourse(''); setReferralSource('')
     setSelectedStudent(null); setError('')
+    setIdFront(null); setIdBack(null); setIdViewError('')
+  }
+
+  // The approving staff member may see the sign-up's Aadhaar photos (logged on the server).
+  const viewSignupId = async () => {
+    const s = activeSignupRef.current
+    if (!s) return
+    setIdViewBusy(true)
+    setIdViewError('')
+    try {
+      setIdViewer(await api('get_signup_id_proof', { id: s.id }))
+    } catch (e) {
+      setIdViewError(e.message)
+    } finally {
+      setIdViewBusy(false)
+    }
   }
 
   const approveSignup = async (r) => {
@@ -1015,8 +1039,9 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
     try {
       const { request } = await api('claim_signup_request', { id: r.id })
       if (activeSignupRef.current && activeSignupRef.current.id !== request.id) releaseSignup(activeSignupRef.current)
-      setSignup({ id: request.id, ref: request.ref, phone: request.phone })
+      setSignup({ id: request.id, ref: request.ref, phone: request.phone, hasIdProof: !!request.hasIdProof })
       setSelectedStudent(null)
+      setIdFront(null); setIdBack(null); setIdViewError('')
       setName(request.name)
       setPhone(request.phone)
       setEmergencyContact(request.emergencyContact)
@@ -1094,6 +1119,12 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
   // authoritative one — this is purely the friendlier surface for it.
   const blockedByActiveMembership = !!selectedStudent?.is_member
 
+  // Aadhaar photos come from the student's sign-up, or are already on file for a returning
+  // student; otherwise staff must take them here (create_membership refuses without them).
+  const signupBringsId = !!activeSignup?.hasIdProof
+  const studentHasId = !!selectedStudent?.has_id_proof
+  const needsIdPhotos = !signupBringsId && !studentHasId
+
   const monthlyFee = isCustomPlan ? (Number(customAmount) || 0) : (packages.find(p => p.hours === hoursPerDay)?.fee ?? 0)
   const isCustomDays = monthsPaid === 'custom'
   const discount = isCustomDays ? 0 : getMultiMonthDiscount(monthsPaid)
@@ -1136,6 +1167,7 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
     if (isCustomDays && !(Number(customDays) > 0)) return setError('Enter a valid number of days')
     if (isCustomDays && !(Number(customDaysAmount) > 0)) return setError('Enter a valid amount collected')
     if (amountPaid > 0 && !isSplitValid(paymentMode, amountPaid)) return setError('Cash + UPI must add up to the amount paid now')
+    if (needsIdPhotos && (!idFront || !idBack)) return setError("Add photos of the front and back of the student's Aadhaar card")
     setLoading(true)
     setError('')
     try {
@@ -1156,8 +1188,11 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
         customDays: isCustomDays ? Number(customDays) : undefined,
         customDaysAmount: isCustomDays ? Number(customDaysAmount) : undefined,
         signupId: activeSignup?.id,
+        idFront: needsIdPhotos ? idFront : undefined,
+        idBack: needsIdPhotos ? idBack : undefined,
       })
       if (activeSignup) { setSignup(null); signupsChanged() }
+      setIdFront(null); setIdBack(null)
       // The backend skips the locker (and its ₹200) if the number was taken moments before
       // submit — the receipt must not show money that was never charged.
       const receiptTotal = withLocker && result.lockerWarning ? grandTotal - lockerExtra : grandTotal
@@ -1229,6 +1264,13 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
       >
         <strong style={{ color: 'var(--text)' }}>{denyTarget.name}</strong>'s details will be deleted. They can fill in the sign-up link again if needed.
       </ConfirmDialog>
+    )}
+    {idViewer && activeSignup && (
+      <IdProofViewer
+        title={`Aadhaar card: sign-up #${activeSignup.ref}`} front={idViewer.front} back={idViewer.back}
+        footer={<p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.6rem' }}>You can see these because you are registering this sign-up. After registration only the owner and admin can see them. This view is recorded.</p>}
+        onClose={() => setIdViewer(null)}
+      />
     )}
     {/* Form on the left; Pending sign-ups on the right (with the owner's WhatsApp message under
         it). On narrow screens Pending sign-ups comes first — see .registration-layout. */}
@@ -1339,6 +1381,35 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
         <div className="form-group">
           <label>Course (NEET PG, UPSC, CA, etc.)</label>
           <input value={course} onChange={(e) => setCourse(e.target.value)} placeholder="What are they preparing for?" />
+        </div>
+        <div className="form-group" data-testid="registration-id-proof">
+          <label>Aadhaar card photos *</label>
+          {signupBringsId ? (
+            <div style={{ background: 'rgba(74,222,128,0.07)', border: '1px solid rgba(74,222,128,0.35)', borderRadius: 6, padding: '0.55rem 0.7rem' }}>
+              <p style={{ fontSize: '0.8rem', color: '#4ade80', fontWeight: 600 }}>Sent by the student with sign-up #{activeSignup.ref}</p>
+              <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.25rem 0 0.45rem' }}>
+                Check that the photos match the student before you create the membership.
+              </p>
+              <button type="button" className="btn btn-ghost" style={{ fontSize: '0.78rem', padding: '0.3rem 0.7rem' }} onClick={viewSignupId} disabled={idViewBusy}>
+                {idViewBusy ? 'Opening…' : 'View Aadhaar photos'}
+              </button>
+              {idViewError && <p className="error-msg">{idViewError}</p>}
+            </div>
+          ) : studentHasId ? (
+            <p style={{ fontSize: '0.8rem', color: '#4ade80' }}>
+              Already on file for this student. The owner or admin can replace them from the student's profile.
+            </p>
+          ) : (
+            <>
+              <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <IdPhotoPicker label="Front" value={idFront} onChange={setIdFront} disabled={loading} testId="registration-id-front" />
+                <IdPhotoPicker label="Back" value={idBack} onChange={setIdBack} disabled={loading} testId="registration-id-back" />
+              </div>
+              <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.4rem' }}>
+                Take clear photos of the student's Aadhaar card. After registration, only the owner and admin can see them.
+              </p>
+            </>
+          )}
         </div>
         <div className="form-group">
           <label>Category</label>

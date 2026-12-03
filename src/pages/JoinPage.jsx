@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { api } from '../lib/api'
 import { REFERRAL_OPTIONS } from '../lib/utils'
+import IdPhotoPicker from '../components/IdPhotoPicker'
 
 // SSP — the public self sign-up page (/join/<branch code>). Reached only by the branch's link,
 // outside the login. It can only submit details; staff approve and finish the registration.
@@ -13,6 +14,10 @@ export default function JoinPage() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [done, setDone] = useState(null)
+  // Aadhaar photos (JPEG data URLs, already shrunk to at most 1 MB each) and consent.
+  const [idFront, setIdFront] = useState(null)
+  const [idBack, setIdBack] = useState(null)
+  const [idConsent, setIdConsent] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -40,10 +45,12 @@ export default function JoinPage() {
     if (!/^\d{10}$/.test(form.emergencyContact)) return setError('Emergency contact must be a 10 digit phone number')
     if (form.phone === form.emergencyContact) return setError('Emergency contact must be a different number from your own')
     if (!form.referralSource) return setError('Please tell us how you heard about us')
+    if (!idFront || !idBack) return setError('Please add photos of the front and back of your Aadhaar card')
+    if (!idConsent) return setError('Please tick the box to agree that we keep your Aadhaar photos')
     setLoading(true)
     setError('')
     try {
-      const res = await api('public_signup_submit', { code, ...form, name })
+      const res = await api('public_signup_submit', { code, ...form, name, idFront, idBack })
       setDone({ ref: res.ref, firstName: name.split(' ')[0], updated: !!res.updated })
     } catch (err) {
       setError(err.message)
@@ -102,6 +109,20 @@ export default function JoinPage() {
                 <option value="">Select an option</option>
                 {REFERRAL_OPTIONS.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
               </select>
+            </div>
+            <div className="form-group">
+              <label>Aadhaar card photos *</label>
+              <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <IdPhotoPicker label="Front" value={idFront} onChange={setIdFront} disabled={loading} testId="join-id-front" />
+                <IdPhotoPicker label="Back" value={idBack} onChange={setIdBack} disabled={loading} testId="join-id-back" />
+              </div>
+              <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.4rem', lineHeight: 1.45 }}>
+                Make sure the name and number are clear. Only the desk (while registering you) and the owner can see these photos.
+              </p>
+              <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-start', marginTop: '0.5rem', fontSize: '0.8rem', fontWeight: 400, cursor: 'pointer' }}>
+                <input type="checkbox" checked={idConsent} onChange={(e) => setIdConsent(e.target.checked)} style={{ width: 'auto', marginTop: '0.2rem' }} data-testid="join-id-consent" />
+                <span>I agree that Perfect Study Space keeps these photos as my ID proof.</span>
+              </label>
             </div>
             {/* Anti-bot trap: hidden from people (and screen readers), filled in by form bots. */}
             <div aria-hidden="true" style={{ position: 'absolute', left: '-10000px', width: 1, height: 1, overflow: 'hidden' }}>

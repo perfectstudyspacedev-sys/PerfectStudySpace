@@ -66,6 +66,9 @@ export default function PendingSignupsPanel({ requests, branchId, activeSignupId
                     <span className="mono">{r.phone}</span> · {formatDateTime(r.createdAt)}
                     {r.branchName && otherBranch && <> · {r.branchName}</>}
                   </div>
+                  <div style={{ fontSize: '0.72rem', marginTop: '0.15rem', color: r.hasIdProof ? '#4ade80' : '#ffaa44' }}>
+                    {r.hasIdProof ? 'Aadhaar photos attached' : 'No Aadhaar photos: add them in the form'}
+                  </div>
                   {r.activeMember && (
                     <div style={{ fontSize: '0.75rem', color: '#ff8888', marginTop: '0.2rem' }}>
                       Already a member{r.activeMember.branch ? ` at ${r.activeMember.branch}` : ''} until {formatDate(r.activeMember.endDate)}. Use Renew on{' '}
