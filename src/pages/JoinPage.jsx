@@ -120,7 +120,7 @@ export default function JoinPage() {
                 Make sure the name and number are clear. Only the desk (while registering you) and the owner can see these photos.
               </p>
               <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-start', marginTop: '0.5rem', fontSize: '0.8rem', fontWeight: 400, cursor: 'pointer' }}>
-                <input type="checkbox" checked={idConsent} onChange={(e) => setIdConsent(e.target.checked)} style={{ width: 'auto', marginTop: '0.2rem' }} data-testid="join-id-consent" />
+                <input type="checkbox" checked={idConsent} onChange={(e) => setIdConsent(e.target.checked)} style={{ marginTop: '0.1rem', borderColor: 'var(--accent)' }} data-testid="join-id-consent" />
                 <span>I agree that Perfect Study Space keeps these photos as my ID proof.</span>
               </label>
             </div>
