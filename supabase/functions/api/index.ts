@@ -4942,9 +4942,11 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
     }
 
     // Admin switch: Aadhaar photos required at desk registrations (all branches). Every staff
-    // member reads it (the registration form needs it); only an admin changes it.
+    // member reads whether it is on (the registration form needs it); only the admin sees who
+    // changed it and when, and only the admin changes it.
     if (action === "get_id_proof_setting") {
-      return json(await idProofSetting(db));
+      const s = await idProofSetting(db);
+      return json(isAdmin(staff) ? s : { required: s.required });
     }
 
     if (action === "update_id_proof_setting") {
