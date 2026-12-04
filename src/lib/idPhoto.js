@@ -23,17 +23,20 @@ async function decode(file) {
   if (typeof createImageBitmap === 'function') {
     try { return await createImageBitmap(file, { imageOrientation: 'from-image' }) } catch { /* fall back to <img> */ }
   }
-  const url = URL.createObjectURL(file)
-  try {
-    return await new Promise((resolve, reject) => {
-      const img = new Image()
-      img.onload = () => resolve(img)
-      img.onerror = () => reject(new Error('unreadable'))
-      img.src = url
-    })
-  } finally {
-    URL.revokeObjectURL(url)
-  }
+  // A data: URL, not a blob: one: the site's Content-Security-Policy (public/_headers) allows
+  // data: images only, so a blob: URL would fail to load on the live site.
+  const url = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(new Error('unreadable'))
+    reader.readAsDataURL(file)
+  })
+  return await new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('unreadable'))
+    img.src = url
+  })
 }
 
 // File -> JPEG data URL of at most 1 MB. Throws an Error with a message for the person.
