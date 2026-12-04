@@ -117,7 +117,7 @@ export default function JoinPage() {
                 <IdPhotoPicker label="Back" value={idBack} onChange={setIdBack} disabled={loading} testId="join-id-back" />
               </div>
               <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.4rem', lineHeight: 1.45 }}>
-                Make sure the name and number are clear. Only the desk (while registering you) and the owner can see these photos.
+                Make sure the name and number are clear.
               </p>
               <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-start', marginTop: '0.5rem', fontSize: '0.8rem', fontWeight: 400, cursor: 'pointer' }}>
                 <input type="checkbox" checked={idConsent} onChange={(e) => setIdConsent(e.target.checked)} style={{ marginTop: '0.1rem', borderColor: 'var(--accent)' }} data-testid="join-id-consent" />

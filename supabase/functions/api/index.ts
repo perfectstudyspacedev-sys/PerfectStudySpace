@@ -1006,6 +1006,24 @@ async function saveIdImages(db: ReturnType<typeof adminClient>, owner: IdOwner, 
   }
 }
 
+// Admin switch (app_settings 'id_proof_required_at_desk', one for all branches): whether staff
+// must add Aadhaar photos at a desk registration. The join link always requires them. Read
+// fresh each time (one row by key), not from the 60 s worker cache, so an admin turning it
+// back on applies at once. A missing row or a failed read counts as ON: required.
+const ID_PROOF_SETTING_KEY = "id_proof_required_at_desk";
+async function idProofSetting(db: ReturnType<typeof adminClient>) {
+  const { data, error } = await db.from("app_settings")
+    .select("value, updated_at, staff:updated_by_staff_id(display_name, username)")
+    .eq("key", ID_PROOF_SETTING_KEY).maybeSingle();
+  if (error || !data) return { required: true, updatedAt: null as string | null, updatedBy: null as string | null };
+  const s = data.staff as { display_name?: string; username?: string } | null;
+  return {
+    required: data.value !== "off",
+    updatedAt: data.updated_at as string | null,
+    updatedBy: s ? (s.display_name || s.username || null) : null,
+  };
+}
+
 // Which sides are on file right now (the image bytes are not read).
 async function idProofSides(db: ReturnType<typeof adminClient>, owner: IdOwner) {
   // paging-ok: at most 2 rows, one current photo per side (unique index, migration 056)
@@ -2324,7 +2342,10 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       if (idGiven && studentHasAnyId && !isOwnerOrAdmin(staff)) {
         return err("This student already has Aadhaar photos on file. Only the owner or admin can replace them.", 403);
       }
-      if (!idGiven && !signupHasId && !studentHasId) return err("Add photos of the front and back of the student's Aadhaar card");
+      // The admin switch can make the photos optional at the desk (never on the join link).
+      if (!idGiven && !signupHasId && !studentHasId && (await idProofSetting(db)).required) {
+        return err("Add photos of the front and back of the student's Aadhaar card");
+      }
 
       // Locker checks run here, before anything is written. They used to run after the
       // membership, payment and cabin were already saved, so "No lockers available" left a
@@ -4918,6 +4939,23 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       await db.from("fee_config").update({ fee }).eq("id", id);
       forget("fee_config");
       return json({ ok: true });
+    }
+
+    // Admin switch: Aadhaar photos required at desk registrations (all branches). Every staff
+    // member reads it (the registration form needs it); only an admin changes it.
+    if (action === "get_id_proof_setting") {
+      return json(await idProofSetting(db));
+    }
+
+    if (action === "update_id_proof_setting") {
+      if (!isAdmin(staff)) return err("Only an admin can change this setting", 403);
+      if (typeof payload.required !== "boolean") return err("required must be true or false");
+      const { error } = await db.from("app_settings").upsert({
+        key: ID_PROOF_SETTING_KEY, value: payload.required ? "on" : "off",
+        updated_by_staff_id: staff.id, updated_at: new Date().toISOString(),
+      });
+      if (error) return err("The setting could not be saved. Please try again.", 500);
+      return json(await idProofSetting(db));
     }
 
     // Shared WhatsApp welcome-message template (app_settings row keyed 'welcome_template') —

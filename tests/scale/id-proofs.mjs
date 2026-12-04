@@ -199,5 +199,36 @@ ok(r.status === 400 && /different from the one on the sign-up/.test(r.body.error
 ok(sql(`select count(*) from students where phone = '${p6}'`) === "0" && sql(`select count(*) from id_proofs where signup_request_id = '${su5}'`) === "2",
   "nothing written; the photos stay with the sign-up");
 
+console.log("\n-- 12. the admin switch (4 Dec 2026): photos optional at the desk, never on the sign-up link");
+r = await call({ action: "get_id_proof_setting" }, staff1);
+ok(r.status === 200 && r.body.required === true, `on by default, and staff can read it: ${said(r)} required=${r.body.required}`);
+for (const [who, tok] of [["staff_1", staff1], ["the owner", owner]]) {
+  r = await call({ action: "update_id_proof_setting", required: false }, tok);
+  ok(r.status === 403, `${who} cannot change it: ${said(r)}`);
+}
+r = await call({ action: "update_id_proof_setting", required: "off" }, admin);
+ok(r.status === 400, `a value that is not true/false refused: ${said(r)}`);
+ok(sql(`select count(*) from app_settings where key = 'id_proof_required_at_desk'`) === "0", "nothing saved by the refused calls");
+r = await call({ action: "update_id_proof_setting", required: false }, admin);
+ok(r.status === 200 && r.body.required === false && !!r.body.updatedAt && !!r.body.updatedBy, `the admin turns it off: ${said(r)} by ${r.body.updatedBy}`);
+const p7 = rnd();
+r = await reg(p7, {});
+ok(r.status === 200, `off: staff register without photos: ${said(r)}`);
+const st7 = sql(`select id from students where phone = '${p7}'`);
+ok(!!st7 && sql(`select count(*) from id_proofs where student_id = '${st7}'`) === "0", "the student is saved with no ID on file");
+r = await reg(rnd(), { idFront: dataUrl(BACK) });
+ok(r.status === 400, `off: one side only is still refused: ${said(r)}`);
+const p8 = rnd();
+r = await reg(p8, { idFront: dataUrl(BACK), idBack: dataUrl(BACK) });
+ok(r.status === 200 && sql(`select count(*) from id_proofs i join students s on s.id = i.student_id where s.phone = '${p8}'`) === "2",
+  `off: photos given are still saved: ${said(r)}`);
+r = await signup(rnd(), {});
+ok(r.status === 400 && /Aadhaar/.test(r.body.error ?? ""), `off: the sign-up link still requires the photos: ${said(r)}`);
+r = await call({ action: "update_id_proof_setting", required: true }, admin);
+ok(r.status === 200 && r.body.required === true, `the admin turns it back on: ${said(r)}`);
+r = await reg(rnd(), {});
+ok(r.status === 400 && /Aadhaar/.test(r.body.error ?? ""), `on again: refused at once without photos (no cache delay): ${said(r)}`);
+sql(`delete from app_settings where key = 'id_proof_required_at_desk'`);
+
 console.log(`\nResult: ${fails ? fails + " FAIL" : "all PASS"}`);
 process.exit(fails ? 1 : 0);

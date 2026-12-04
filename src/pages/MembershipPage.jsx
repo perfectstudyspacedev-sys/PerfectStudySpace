@@ -872,7 +872,7 @@ function ActiveMembersTab({ branchId, tempPackages, permPackages }) {
 // ── New Membership form ────────────────────────────────────────────────────
 function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, signups }) {
   const navigate = useNavigate()
-  const { isOwner } = useAuth()
+  const { isOwner, isAdmin } = useAuth()
   // SSP A1 — the self sign-up currently loaded into this form (this staff member holds its lock).
   const [activeSignup, setActiveSignup] = useState(null)
   const [signupBusyId, setSignupBusyId] = useState(null)
@@ -886,6 +886,11 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
   const [idViewer, setIdViewer] = useState(null)
   const [idViewError, setIdViewError] = useState('')
   const [idViewBusy, setIdViewBusy] = useState(false)
+  // Admin switch (one for all branches): are the photos required at the desk? Treated as
+  // required until the server says otherwise; the server checks it again on submit.
+  const [idSetting, setIdSetting] = useState({ required: true, updatedAt: null, updatedBy: null })
+  const [idSettingSaving, setIdSettingSaving] = useState(false)
+  const [idSettingMsg, setIdSettingMsg] = useState('')
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
   const [emergencyContact, setEmergencyContact] = useState('')
@@ -918,6 +923,23 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
   const [waTemplateDraft, setWaTemplateDraft] = useState('')
   const [waTemplateSaving, setWaTemplateSaving] = useState(false)
   const [waTemplateMsg, setWaTemplateMsg] = useState('')
+
+  useEffect(() => {
+    api('get_id_proof_setting').then(setIdSetting).catch(() => {})
+  }, [])
+
+  const saveIdSetting = async (required) => {
+    setIdSettingSaving(true)
+    setIdSettingMsg('')
+    try {
+      setIdSetting(await api('update_id_proof_setting', { required }))
+      setIdSettingMsg(required ? 'Saved. Staff must add the photos at every registration.' : 'Saved. Photos are optional for staff at the desk.')
+    } catch (e) {
+      setIdSettingMsg(e.message)
+    } finally {
+      setIdSettingSaving(false)
+    }
+  }
 
   useEffect(() => {
     api('get_welcome_template').then(({ value }) => {
@@ -1124,6 +1146,7 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
   const signupBringsId = !!activeSignup?.hasIdProof
   const studentHasId = !!selectedStudent?.has_id_proof
   const needsIdPhotos = !signupBringsId && !studentHasId
+  const idPhotosRequired = needsIdPhotos && idSetting.required
 
   const monthlyFee = isCustomPlan ? (Number(customAmount) || 0) : (packages.find(p => p.hours === hoursPerDay)?.fee ?? 0)
   const isCustomDays = monthsPaid === 'custom'
@@ -1167,7 +1190,8 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
     if (isCustomDays && !(Number(customDays) > 0)) return setError('Enter a valid number of days')
     if (isCustomDays && !(Number(customDaysAmount) > 0)) return setError('Enter a valid amount collected')
     if (amountPaid > 0 && !isSplitValid(paymentMode, amountPaid)) return setError('Cash + UPI must add up to the amount paid now')
-    if (needsIdPhotos && (!idFront || !idBack)) return setError("Add photos of the front and back of the student's Aadhaar card")
+    if (idPhotosRequired && (!idFront || !idBack)) return setError("Add photos of the front and back of the student's Aadhaar card")
+    if (needsIdPhotos && !idFront !== !idBack) return setError('Add photos of both the front and back of the Aadhaar card, or neither')
     setLoading(true)
     setError('')
     try {
@@ -1188,8 +1212,8 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
         customDays: isCustomDays ? Number(customDays) : undefined,
         customDaysAmount: isCustomDays ? Number(customDaysAmount) : undefined,
         signupId: activeSignup?.id,
-        idFront: needsIdPhotos ? idFront : undefined,
-        idBack: needsIdPhotos ? idBack : undefined,
+        idFront: needsIdPhotos ? idFront || undefined : undefined,
+        idBack: needsIdPhotos ? idBack || undefined : undefined,
       })
       if (activeSignup) { setSignup(null); signupsChanged() }
       setIdFront(null); setIdBack(null)
@@ -1383,7 +1407,7 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
           <input value={course} onChange={(e) => setCourse(e.target.value)} placeholder="What are they preparing for?" />
         </div>
         <div className="form-group" data-testid="registration-id-proof">
-          <label>Aadhaar card photos *</label>
+          <label>Aadhaar card photos{needsIdPhotos && !idPhotosRequired ? ' (optional)' : ' *'}</label>
           {signupBringsId ? (
             <div style={{ background: 'rgba(74,222,128,0.07)', border: '1px solid rgba(74,222,128,0.35)', borderRadius: 6, padding: '0.55rem 0.7rem' }}>
               <p style={{ fontSize: '0.8rem', color: '#4ade80', fontWeight: 600 }}>Sent by the student with sign-up #{activeSignup.ref}</p>
@@ -1408,6 +1432,7 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
               </div>
               <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.4rem' }}>
                 Take clear photos of the student's Aadhaar card. After registration, only the owner and admin can see them.
+                {!idPhotosRequired && " Not required right now: they can also be added later from the student's profile."}
               </p>
             </>
           )}
@@ -1601,7 +1626,8 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
     </div>
 
     {isOwner && (
-      <div className="card registration-extra">
+      <div className="registration-extra" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+      <div className="card">
         <h3 style={{ color: 'var(--accent)', marginBottom: '0.5rem' }}>WhatsApp Welcome Message</h3>
         <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
           Sent automatically to the phone number above as soon as the membership is created. Use <code>{'{name}'}</code> where
@@ -1619,6 +1645,28 @@ function NewMembershipForm({ branchId, onCreated, tempPackages, permPackages, si
           >{waTemplateSaving ? 'Saving…' : 'Save for All Staff'}</button>
           {waTemplateMsg && <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{waTemplateMsg}</span>}
         </div>
+      </div>
+      {isAdmin && (
+        <div className="card" data-testid="id-proof-setting">
+          <h3 style={{ color: 'var(--accent)', marginBottom: '0.5rem' }}>Aadhaar Photos at the Desk</h3>
+          <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
+            On: staff must add the Aadhaar photos to complete a New Registration. Off: staff can register without them.
+            Students signing up through the join link must always add them. One setting for all branches; only the admin sees it.
+          </p>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', cursor: idSettingSaving ? 'wait' : 'pointer' }}>
+            <input
+              type="checkbox" checked={idSetting.required} disabled={idSettingSaving}
+              onChange={(e) => saveIdSetting(e.target.checked)} data-testid="id-proof-setting-toggle"
+            />
+            <span>Require Aadhaar photos at desk registrations</span>
+          </label>
+          <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.5rem' }}>
+            {idSettingMsg || (idSetting.updatedAt
+              ? `Now ${idSetting.required ? 'on' : 'off'}. Last changed by ${idSetting.updatedBy || 'someone'} on ${new Date(idSetting.updatedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}.`
+              : 'Now on (the default).')}
+          </p>
+        </div>
+      )}
       </div>
     )}
     </div>
