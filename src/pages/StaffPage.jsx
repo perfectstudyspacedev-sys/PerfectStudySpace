@@ -206,6 +206,7 @@ export default function StaffPage() {
 
   const handleCreate = async (e) => {
     e.preventDefault()
+    if (password.trim().length < 8) { setError('The password must be at least 8 characters'); return }
     setSaving(true)
     setError('')
     try {
@@ -231,6 +232,7 @@ export default function StaffPage() {
 
   const handleEditSave = async () => {
     if (!editTarget) return
+    if (editPassword && editPassword.trim().length < 8) { setEditError('The new password must be at least 8 characters'); return }
     setEditSaving(true)
     setEditError('')
     try {
@@ -395,8 +397,8 @@ export default function StaffPage() {
                 <input value={username} onChange={(e) => setUsername(e.target.value)} required />
               </div>
               <div className="form-group">
-                <label>Password</label>
-                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+                <label>Password (at least 8 characters)</label>
+                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" required />
               </div>
               <div className="form-group">
                 <label>Display Name</label>
@@ -439,8 +441,8 @@ export default function StaffPage() {
               </select>
             </div>
             <div className="form-group">
-              <label>New Password (leave blank to keep current)</label>
-              <input type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} placeholder="••••••••" />
+              <label>New Password (at least 8 characters; leave blank to keep current)</label>
+              <input type="password" autoComplete="new-password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} placeholder="••••••••" />
             </div>
             {editError && <p className="error-msg">{editError}</p>}
             <div className="modal-actions">

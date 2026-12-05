@@ -25,6 +25,30 @@ function err(message: string, status = 400) {
   return json({ error: message }, status);
 }
 
+// What a person sees when the database refuses something. Raw Postgres text names tables,
+// columns and constraints, so it goes to the server log (with the line that hit it) instead.
+// A rule our own SQL raises on purpose (SQLSTATE P0001) is written for people: shown as is.
+const DB_FAIL_MESSAGE = "That could not be saved because of a server problem. Please try again, and report it if it keeps happening.";
+function dbMessage(e: { code?: string; message: string }, frame = 2): string {
+  if (e.code === "P0001") return e.message;
+  const where = new Error().stack?.split("\n")[frame]?.trim() ?? "";
+  console.error("database error:", e.code ?? "", e.message, where);
+  return DB_FAIL_MESSAGE;
+}
+function dbErr(e: { code?: string; message: string }, status = 400) {
+  return err(dbMessage(e, 3), status);
+}
+
+// A new or reset staff password. Passwords already set keep working; this applies the next
+// time one is chosen. Checked trimmed, the same way login reads it.
+const STAFF_PASSWORD_MIN = 8;
+function staffPasswordProblem(p: unknown): string | null {
+  const pw = typeof p === "string" ? p.trim() : "";
+  if (pw.length < STAFF_PASSWORD_MIN) return `The password must be at least ${STAFF_PASSWORD_MIN} characters`;
+  if (pw.length > 72) return "The password is too long (72 characters max)";
+  return null;
+}
+
 // A staff member's session token lasts 7 days, and the frontend keeps it in sessionStorage —
 // which survives as long as the browser tab stays open (very common on an always-on
 // front-desk computer). That means a staff member can be actively using the app all day
@@ -74,7 +98,7 @@ function getAllBranches(db: ReturnType<typeof adminClient>): Promise<BranchRow[]
   return cached("branches", async () => {
     const { data, error } = await db.from("branches")
       .select("id, name, desk_count, shift_config, locker_capacity, is_active").order("name").order("id");
-    if (error) throw new Error(error.message);
+    if (error) throw new Error(dbMessage(error));
     return (data ?? []) as BranchRow[];
   });
 }
@@ -84,7 +108,7 @@ async function activeBranches(db: ReturnType<typeof adminClient>) { return (awai
 function feeConfigRows(db: ReturnType<typeof adminClient>): Promise<any[]> {
   return cached("fee_config", async () => {
     const { data, error } = await db.from("fee_config").select("*").order("config_type").order("sort_order").order("id");
-    if (error) throw new Error(error.message);
+    if (error) throw new Error(dbMessage(error));
     return data ?? [];
   });
 }
@@ -101,11 +125,11 @@ function clientIp(req: Request): string | null {
 }
 
 // A booking insert refused by migration 053's "one open session per student / per desk"
-// rules (two check-ins at the same moment). Any other error passes through unchanged.
+// rules (two check-ins at the same moment). Any other error gets the plain dbMessage text.
 function openSessionMessage(e: { code?: string; message: string }): string {
   if (e.code === "23505" && e.message.includes("uq_bookings_one_open_per_student")) return "This student already has an open session. Check them out first.";
   if (e.code === "23505" && e.message.includes("uq_bookings_one_open_per_desk")) return "That desk is already in use by another open session";
-  return e.message;
+  return dbMessage(e);
 }
 
 // ─── Students list rows (list_students, list_students_page, export_students) ───
@@ -653,7 +677,7 @@ async function fetchAllRows<T = Record<string, any>>(buildQuery: () => any, page
   const rows: T[] = [];
   for (;;) {
     const { data, error } = await buildQuery().range(rows.length, rows.length + pageSize - 1);
-    if (error) throw new Error(error.message);
+    if (error) throw new Error(dbMessage(error));
     if (!data?.length) return rows;
     rows.push(...data);
   }
@@ -776,7 +800,7 @@ async function upsertStudent(db: ReturnType<typeof adminClient>, name: string, p
         return { id: raced.id, isNew: false };
       }
     }
-    throw new Error(error.message);
+    throw new Error(dbMessage(error));
   }
   return { id: s!.id, isNew: true };
 }
@@ -841,7 +865,7 @@ async function recordTransaction(db: ReturnType<typeof adminClient>, row: Record
   const { error } = await db.from("transactions").insert(row);
   if (error) {
     console.error("transactions insert failed:", error.message, JSON.stringify(row));
-    throw new Error(`The ₹${row.amount} ${row.category} payment could not be saved to the ledger (${error.message}). Note it down and add it from the student's Payment History.`);
+    throw new Error(`The ₹${row.amount} ${row.category} payment could not be saved to the ledger. Note it down and add it from the student's Payment History.`);
   }
 }
 
@@ -851,7 +875,7 @@ async function recordWaiver(db: ReturnType<typeof adminClient>, row: Record<stri
   const { error } = await db.from("waivers").insert(row);
   if (error) {
     console.error("waivers insert failed:", error.message, JSON.stringify(row));
-    throw new Error(`The waiver could not be logged (${error.message}).`);
+    throw new Error(`The waiver could not be logged. Please try again.`);
   }
 }
 
@@ -861,6 +885,30 @@ const STUDY_REPORT_MAX_DAYS = 60;
 const SIGNUP_CLAIM_MINUTES = 15;
 // Spam ceiling: a branch never legitimately has this many students waiting at the desk at once.
 const SIGNUP_PENDING_LIMIT = 50;
+
+// Public forms (migration 057): accepted submissions per sender address in 24 hours. Every
+// student on a branch's Wi-Fi shares one address, so the sign-up number leaves room for a
+// busy day; past it the page tells them to speak to the desk, who can register them there.
+// When the address is not known (no proxy header) there is no cap, as with the login lockout.
+const PUBLIC_FORM_DAILY_LIMIT = { enquiry: 5, signup: 20 } as const;
+type PublicForm = keyof typeof PUBLIC_FORM_DAILY_LIMIT;
+const dayAgo = () => new Date(Date.now() - 24 * 3600_000).toISOString();
+
+async function publicFormOverLimit(db: ReturnType<typeof adminClient>, form: PublicForm, ip: string | null): Promise<boolean> {
+  if (!ip) return false;
+  const { count, error } = await db.from("public_form_submissions")
+    .select("*", { count: "exact", head: true }).eq("form", form).eq("ip", ip).gte("submitted_at", dayAgo());
+  // Table missing (057 not applied yet) or a blip: let the form work rather than turn people away.
+  if (error) { console.error("public form limit check unavailable:", error.message); return false; }
+  return (count ?? 0) >= PUBLIC_FORM_DAILY_LIMIT[form];
+}
+
+async function recordPublicForm(db: ReturnType<typeof adminClient>, form: PublicForm, ip: string | null) {
+  if (!ip) return;
+  await db.from("public_form_submissions").delete().lt("submitted_at", dayAgo());
+  const { error } = await db.from("public_form_submissions").insert({ form, ip });
+  if (error) console.error("public form submission not recorded:", error.message);
+}
 const SIGNUP_REFERRALS = ["google_search", "instagram", "word_of_mouth", "flex", "ai_platform"];
 // 32 symbols, so a random byte maps onto them without bias; no i/l/o/u to misread.
 const CODE_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
@@ -1031,7 +1079,7 @@ async function idProofSides(db: ReturnType<typeof adminClient>, owner: IdOwner) 
   const { data, error } = "studentId" in owner
     ? await base.eq("student_id", owner.studentId).is("replaced_at", null)
     : await base.eq("signup_request_id", owner.signupId);
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(dbMessage(error));
   type Row = { side: IdSide; size_bytes: number; created_at: string; uploaded_by_staff_id: string | null; staff: { display_name: string | null; username: string } | null };
   const rows = (data ?? []) as unknown as Row[];
   const pick = (side: IdSide) => {
@@ -1051,7 +1099,7 @@ async function idProofImages(db: ReturnType<typeof adminClient>, owner: IdOwner)
   const { data, error } = "studentId" in owner
     ? await base.eq("student_id", owner.studentId).is("replaced_at", null)
     : await base.eq("signup_request_id", owner.signupId);
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(dbMessage(error));
   const rows = (data ?? []) as { side: IdSide; mime_type: string; image: string }[];
   const url = (side: IdSide) => {
     const r = rows.find((x) => x.side === side);
@@ -1077,7 +1125,7 @@ async function recordPayout(db: ReturnType<typeof adminClient>, row: Record<stri
   const { error } = await db.from("payouts").insert(row);
   if (error) {
     console.error("payouts insert failed:", error.message, JSON.stringify(row));
-    throw new Error(`The ₹${row.amount} refund (${row.payout_type}) could not be saved to the ledger (${error.message}). Note it down and report it.`);
+    throw new Error(`The ₹${row.amount} refund (${row.payout_type}) could not be saved to the ledger. Note it down and report it.`);
   }
 }
 
@@ -1153,7 +1201,7 @@ async function computeOverstay(db: ReturnType<typeof adminClient>, mem: { studen
     .eq("student_id", mem.student_id).neq("booking_type", "walkin").neq("status", "cancelled")
     .gte("start_time", istDayStart(addDays(mem.end_date, 1)))
     .order("start_time", { ascending: false }).limit(1);
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(dbMessage(error));
   const lastVisitDate = data?.[0] ? toISTDateStr(data[0].start_time) : null;
   if (!lastVisitDate) return none;
   const overstayDays = Math.min(Math.max(daysBetween(mem.end_date, lastVisitDate), 0), MEMBERSHIP_GRACE_DAYS);
@@ -1190,7 +1238,7 @@ function unusedDaysRefund(
 // the food simply never being paid for.
 async function unpaidFoodBillsFor(db: ReturnType<typeof adminClient>, studentId: string) {
   const { data, error } = await db.from("food_bills").select("id, total").eq("student_id", studentId).eq("paid", false);
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(dbMessage(error));
   const bills = (data ?? []) as { id: string; total: number }[];
   return { bills, total: Math.round(bills.reduce((sum, b) => sum + Number(b.total), 0) * 100) / 100 };
 }
@@ -1210,9 +1258,9 @@ async function moneyTx(
     console.error(`${fn} unavailable (migration 054 missing), using the step-by-step path`);
     return null;
   }
-  if (error.code === "P0001") return { fail: err(error.message) };
+  if (error.code === "P0001") return { fail: dbErr(error) };
   console.error(`${fn} failed:`, error.message);
-  return { fail: err(error.message, 500) };
+  return { fail: dbErr(error, 500) };
 }
 
 async function insertPaymentTransactions(
@@ -1416,6 +1464,12 @@ Deno.serve(async (req) => {
 
       if (!name) return err("Name is required");
       if (!phone) return err("Phone is required");
+      // Limits so one request can't stuff the enquiry list or the staff popup with pages of text.
+      if (name.length > 80) return err("Name is too long (80 characters max)");
+      const phoneDigits = phone.replace(/\D/g, "").length;
+      if (phone.length > 20 || phoneDigits < 10 || phoneDigits > 13) return err("Please enter a valid phone number");
+      if (branchLabel.length > 80 || packageInterest.length > 80) return err("Invalid branch or package");
+      if (message.length > 2000) return err("Message is too long (2000 characters max)");
 
       // Website copy says "100ft Road"; the DB's seeded name is "100 Feet Road". Translate here
       // so the website never has to change its copy, and branches are looked up by name at
@@ -1426,6 +1480,17 @@ Deno.serve(async (req) => {
       const { data: branch, error: branchError } = await db.from("branches")
         .select("id").eq("name", resolvedBranchName).maybeSingle();
       if (branchError || !branch) return err("Invalid branch");
+
+      const ip = clientIp(req);
+      if (await publicFormOverLimit(db, "enquiry", ip)) {
+        return err("Too many enquiries have been sent from this connection today. Please call us instead.", 429);
+      }
+      // The same phone already enquired at this branch today (a double click, or a bot
+      // repeating itself): answer as if it worked, but don't add a second row or popup.
+      // paging-ok: limit(1), only asks whether one exists
+      const { data: repeat } = await db.from("enquiries").select("id")
+        .eq("branch_id", branch.id).eq("phone", phone).eq("source", "website_form").gte("created_at", dayAgo()).limit(1);
+      if (repeat?.length) return json({ ok: true });
 
       // No dedicated "package interest" column downstream — fold it into the free-text message,
       // prefixed so staff see it at a glance without losing whatever the visitor typed.
@@ -1440,7 +1505,8 @@ Deno.serve(async (req) => {
         message: combinedMessage || null,
         created_by_staff_id: null,
       });
-      if (insertError) return err(insertError.message);
+      if (insertError) return dbErr(insertError, 500);
+      await recordPublicForm(db, "enquiry", ip);
 
       // Surface it to that branch's staff the same way as any other system-generated
       // notice — tagged so useMessageAlerts gives it its own icon/title instead of an
@@ -1474,6 +1540,10 @@ Deno.serve(async (req) => {
       const ids = parseIdImages(payload);
       if ("error" in ids) return err(ids.error);
       if (!ids.front || !ids.back) return err("Please add photos of the front and back of your Aadhaar card");
+      const ip = clientIp(req);
+      if (await publicFormOverLimit(db, "signup", ip)) {
+        return err("Too many sign-ups have been sent from this connection today. Please speak to the desk.", 429);
+      }
 
       await purgeExpiredSignups(db);
       const fields = {
@@ -1499,6 +1569,7 @@ Deno.serve(async (req) => {
         } catch (e) {
           return err(e instanceof Error ? e.message : "Your photos could not be saved. Please try again.", 500);
         }
+        await recordPublicForm(db, "signup", ip);
         return json({ ok: true, ref: existing.ref_code, updated: true });
       };
       const resubmitted = await updateExisting();
@@ -1529,6 +1600,7 @@ Deno.serve(async (req) => {
             branch_id: signupBranch.id, sender_staff_id: null, recipient_type: "staff",
             content: `[new_signup] ${v.name} (…${v.phone.slice(-4)}) · Ref #${ref}`,
           });
+          await recordPublicForm(db, "signup", ip);
           return json({ ok: true, ref });
         }
         if (insErr.code !== "23505") {
@@ -1609,7 +1681,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const { data, error: pErr } = await allRows(() => db.from("bookings")
         .select("id, start_time, end_time, hours, is_paused, students(name)")
         .eq("branch_id", branchId).eq("status", "active"));
-      if (pErr) return err(pErr.message);
+      if (pErr) return dbErr(pErr);
       return json({ bookings: data ?? [] });
     }
 
@@ -1621,7 +1693,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         const q = db.from("tasks").select("id, title, assigned_by_staff_id, assigned_to_staff_id").eq("assigned_to_staff_id", staff.id);
         return isOwnerOrAdmin(staff) ? q : q.eq("branch_id", staff.branch_id!);
       });
-      if (tErr) return err(tErr.message);
+      if (tErr) return dbErr(tErr);
       return json({ tasks: data ?? [] });
     }
 
@@ -1954,7 +2026,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const { phone } = payload;
       const { data, error: lookupErr } = await db.from("students").select("id, name, phone, course, status, emergency_contact")
         .eq("phone", phone).maybeSingle();
-      if (lookupErr) return err(lookupErr.message);
+      if (lookupErr) return dbErr(lookupErr);
       if (!data) return json({ student: null });
       const { data: membership } = await db.from("memberships").select("*, branches(name)")
         .eq("student_id", data.id).eq("is_active", true)
@@ -2099,7 +2171,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       }
       await purgeExpiredSignups(db);
       const { data, error } = await q;
-      if (error) return err(error.message, 500);
+      if (error) return dbErr(error, 500);
       type SignupRow = { id: string; branch_id: string; ref_code: string; name: string; phone: string; emergency_contact: string; course: string | null; referral_source: string; claimed_by_staff_id: string | null; claimed_at: string | null; created_at: string; branches: { name: string } | null; staff: { display_name: string | null; username: string } | null };
       const list = (data ?? []) as unknown as SignupRow[];
 
@@ -2198,7 +2270,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         if (action === "get_signup_link") upd = upd.is("signup_code", null);
         const { data: saved, error: upErr } = await upd.select("signup_code");
         if (upErr && upErr.code === "23505") continue;
-        if (upErr) return err(upErr.message, 500);
+        if (upErr) return dbErr(upErr, 500);
         if (saved?.length) return json({ code: saved[0].signup_code });
         const { data: now } = await db.from("branches").select("signup_code").eq("id", branchId).single();
         return json({ code: now?.signup_code ?? null });
@@ -2253,7 +2325,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         if (!isAdmin(staff)) return err("Only the admin can see who viewed the Aadhaar photos.", 403);
         const { data, error } = await db.from("id_proof_views").select("viewer_name, viewer_role, context, viewed_at")
           .eq("student_id", student.id).order("viewed_at", { ascending: false }).limit(50);
-        if (error) return err(error.message, 500);
+        if (error) return dbErr(error, 500);
         return json({ views: data ?? [] });
       }
 
@@ -2526,7 +2598,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         plan_amount: Math.round(totalPaid * 100) / 100,
         plan_days: isCustomDaysPlan ? customDaysCount : daysBetween(startDate, endDate) + 1,
       }).select("id").single();
-      if (mErr) return err(mErr.message);
+      if (mErr) return dbErr(mErr);
 
       await insertPaymentTransactions(db, {
         student_id: studentId, branch_id: branchId, membership_id: mem!.id,
@@ -2594,7 +2666,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         branch_id: branchId, name, phone, hours_per_day: hoursPerDay || null, notes: notes || null,
         created_by_staff_id: staff.id,
       });
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
       return json({ ok: true });
     }
 
@@ -2667,7 +2739,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         locker_due_date: endDate, deposit_amount: deposit, monthly_fee: 100,
         amount_paid: amountPaid, fee_due: feeDue,
       }).select("*").single();
-      if (lErr) return err(lErr.message);
+      if (lErr) return dbErr(lErr);
 
       if (amountPaid > 0) {
         await insertPaymentTransactions(db, {
@@ -2718,7 +2790,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const { data: releasedRows, error: relErr } = await db.from("lockers")
         .update({ is_active: false, fee_due: 0, deposit_returned: true })
         .eq("id", lockerId).eq("is_active", true).select("id");
-      if (relErr) return err(relErr.message);
+      if (relErr) return dbErr(relErr);
       if (!releasedRows?.length) return err("This locker was already returned. Refresh the page.");
 
       if (netAmount > 0) {
@@ -3006,13 +3078,13 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
           // Revenue while the attendance edit reported success.
           const { data: existingTxns, error: otLookupErr } = await db.from("transactions").select("id, amount")
             .eq("booking_id", bookingId).eq("category", "overtime").order("created_at", { ascending: true });
-          if (otLookupErr) return err(`Attendance saved, but the overtime charge couldn't be checked: ${otLookupErr.message}`, 500);
+          if (otLookupErr) return err(`Attendance saved, but the overtime charge couldn't be checked. ${dbMessage(otLookupErr)}`, 500);
           const existingTxn = existingTxns?.[0];
           if (existingTxn) {
             const { error: otWriteErr } = overtimeCharge > 0
               ? await db.from("transactions").update({ amount: overtimeCharge }).eq("id", existingTxn.id)
               : await db.from("transactions").delete().eq("id", existingTxn.id);
-            if (otWriteErr) return err(`Attendance saved, but the overtime charge couldn't be updated: ${otWriteErr.message}`, 500);
+            if (otWriteErr) return err(`Attendance saved, but the overtime charge couldn't be updated. ${dbMessage(otWriteErr)}`, 500);
           } else if (overtimeCharge > 0) {
             await recordTransaction(db, {
               student_id: booking.student_id, branch_id: booking.branch_id,
@@ -3126,7 +3198,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         hours, scheduled_hours: scheduledHours, amount: 0, status: "completed",
         created_by_staff_id: staff.id,
       }).select("id").single();
-      if (bErr) return err(bErr.message);
+      if (bErr) return dbErr(bErr);
 
       await db.from("students").update({
         total_visits: (student.total_visits ?? 0) + 1,
@@ -3170,7 +3242,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const releasingDesk = mem.category === "permanent" && !!mem.desk_id;
       if (releasingDesk) {
         const { error: deskErr } = await db.from("desks").update({ status: "free", seat_type: "floating", assigned_student_id: null }).eq("id", mem.desk_id);
-        if (deskErr) return err(deskErr.message);
+        if (deskErr) return dbErr(deskErr);
       }
 
       await db.from("memberships").update({
@@ -3324,7 +3396,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         status: "completed", end_time: stampedEndTime,
         is_paused: false, paused_at: null, total_pause_minutes: 0,
       }).eq("id", bookingId).eq("status", "active").select("id");
-      if (closeErr) return err(closeErr.message);
+      if (closeErr) return dbErr(closeErr);
       if (!closedRows?.length) return err("This session has already been checked out.");
 
       if (booking.desk_id) {
@@ -3489,7 +3561,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         p_export: action === "export_students",
       });
       if (!sp.error && sp.data) return json(sp.data);
-      if (sp.error && sp.error.code !== "PGRST202") return err(sp.error.message, 500);
+      if (sp.error && sp.error.code !== "PGRST202") return dbErr(sp.error, 500);
       console.error("students_page unavailable (migration 055 missing), building the list in the worker");
       const all = await studentRows(db, branchIds);
       const view = allBranches ? filterCombinedStudents(all, payload) : filterSortStudents(all, payload);
@@ -3602,7 +3674,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       }).eq("id", studentId).select("*").single();
       if (upErr) {
         if (upErr.code === "23505") return err(`Phone ${cleanPhone} already belongs to another student`);
-        return err(upErr.message);
+        return dbErr(upErr);
       }
       return json({ ok: true, student: updated });
     }
@@ -3648,7 +3720,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       }
       if (activeMem?.desk_id) {
         const { error: releaseErr } = await db.from("desks").update({ status: "free", seat_type: "floating", assigned_student_id: null }).eq("id", activeMem.desk_id);
-        if (releaseErr) return err(releaseErr.message);
+        if (releaseErr) return dbErr(releaseErr);
       }
       if (activeMem) {
         const { error: memErr } = await db.from("memberships").update({
@@ -3656,7 +3728,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
           desk_id: newDesk?.id ?? null, cabin_no: newDesk?.label ?? null,
           seat_type: newDesk ? "fixed" : activeMem.category === "permanent" ? "floating" : undefined,
         }).eq("id", activeMem.id);
-        if (memErr) return err(memErr.message);
+        if (memErr) return dbErr(memErr);
       }
 
       // A locker is physically tied to its branch, so it's surrendered on transfer. That's a
@@ -3691,7 +3763,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       }
 
       const { error } = await db.from("students").update({ branch_id: newBranchId }).eq("id", studentId);
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
 
       return json({ ok: true, lockerRentCarried, lockerDepositRefunded });
     }
@@ -4228,7 +4300,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       // reason and is logged with the amount and who did it.
       if (!reason || !String(reason).trim()) return err("Enter a reason");
       const { error: exclErr } = await db.from("overtime_sessions").update({ excluded: !!excluded }).eq("id", overtimeSessionId);
-      if (exclErr) return err(exclErr.message, 500);
+      if (exclErr) return dbErr(exclErr, 500);
       await recordWaiver(db, {
         branch_id: row.branch_id, student_id: row.student_id, membership_id: row.membership_id ?? null,
         waiver_type: excluded ? "overtime_omit" : "overtime_restore", amount: Number(row.billed_amount ?? 0),
@@ -4327,7 +4399,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         payment_mode: passCoversOrder ? "other" : (isPaid ? paymentMode : null), paid: isPaid,
         created_by_staff_id: staff.id,
       }).select("id").single();
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
 
       for (const li of lineItems) {
         await db.from("food_bill_items").insert({ food_bill_id: bill!.id, ...li });
@@ -4356,7 +4428,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const { data, error } = await db.from("food_items").insert({
         branch_id: branchId, name: name.trim(), price: Number(price), is_active: true,
       }).select("id").single();
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
       return json({ ok: true, item: data });
     }
 
@@ -4408,7 +4480,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       } else {
         const { data: created, error } = await db.from("inventory_items")
           .insert({ branch_id: branchId, name: trimmedName, quantity: addNum }).select("id").single();
-        if (error) return err(error.message);
+        if (error) return dbErr(error);
         itemId = created!.id;
         newQuantity = addNum;
       }
@@ -4579,7 +4651,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
           db.from("students").select("id", { count: "exact", head: true })
             .in("branch_id", branchFilter).is("referral_source", null),
         ]);
-        if (notRecordedErr) return err(notRecordedErr.message, 500);
+        if (notRecordedErr) return dbErr(notRecordedErr, 500);
         notRecorded = count ?? 0;
         for (const s of students) {
           const key = s.referral_source || "unknown";
@@ -4965,7 +5037,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
     if (action === "get_welcome_template") {
       const data = await cached("welcome_template", async () => {
         const r = await db.from("app_settings").select("value").eq("key", "welcome_template").maybeSingle();
-        if (r.error) throw new Error(r.error.message);
+        if (r.error) throw new Error(dbMessage(r.error));
         return r.data;
       });
       return json({ value: data?.value ?? DEFAULT_WELCOME_TEMPLATE });
@@ -5100,7 +5172,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         repeat_interval: repeatInterval ?? "none",
       }));
       const { data: tasks, error: tErr } = await db.from("tasks").insert(rows).select("*");
-      if (tErr) return err(tErr.message);
+      if (tErr) return dbErr(tErr);
       return json({ ok: true, tasks });
     }
 
@@ -5121,7 +5193,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         }
         return q;
       });
-      if (lErr) return err(lErr.message);
+      if (lErr) return dbErr(lErr);
 
       const recurringIds = (data ?? []).filter(t => t.repeat_interval !== "none").map(t => t.id);
       const { data: completions } = await allRowsIn(recurringIds, (ids) =>
@@ -5193,7 +5265,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         }
         return q;
       });
-      if (rErr) return err(rErr.message);
+      if (rErr) return dbErr(rErr);
 
       const dueTasks = (data ?? []).filter(t => isTaskDueOn(t, targetDate) && (t.assigned_to?.is_active !== false || targetDate < todayISO()));
       const recurringIds = dueTasks.filter(t => t.repeat_interval !== "none").map(t => t.id);
@@ -5223,7 +5295,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         }
         return q;
       });
-      if (tErr) return err(tErr.message);
+      if (tErr) return dbErr(tErr);
 
       const today = todayISO();
       const LOOKBACK_DAYS = 7;
@@ -5316,12 +5388,16 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const newRole = role ?? "staff";
       if (!["staff", "owner", "admin"].includes(newRole)) return err("Invalid role");
       if (newRole === "admin" && !isAdmin(staff)) return err("Only an admin can create an admin account", 403);
-      const { data: hash } = await db.rpc("hash_staff_password", { plain_password: password });
+      if (!String(username ?? "").trim()) return err("Username is required");
+      const pwProblem = staffPasswordProblem(password);
+      if (pwProblem) return err(pwProblem);
+      // Trimmed, as login trims what is typed: a stray space at either end can't lock them out.
+      const { data: hash } = await db.rpc("hash_staff_password", { plain_password: String(password).trim() });
       const { error } = await db.from("staff").insert({
         username, password_hash: hash, role: newRole,
         display_name: displayName, branch_id: branchId,
       });
-      if (error) return err(error.code === "23505" ? "That username is already taken (usernames aren't case-sensitive)" : error.message);
+      if (error) return err(error.code === "23505" ? "That username is already taken (usernames aren't case-sensitive)" : dbMessage(error));
       return json({ ok: true });
     }
 
@@ -5352,12 +5428,14 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       if (branchId !== undefined && branchId !== "") updates.branch_id = branchId;
       if (isActive === false) updates.is_active = false;
       if (newPassword) {
-        const { data: hash } = await db.rpc("hash_staff_password", { plain_password: newPassword });
+        const pwProblem = staffPasswordProblem(newPassword);
+        if (pwProblem) return err(pwProblem);
+        const { data: hash } = await db.rpc("hash_staff_password", { plain_password: String(newPassword).trim() });
         updates.password_hash = hash;
       }
 
       const { error } = await db.from("staff").update(updates).eq("id", staffId);
-      if (error) return err(error.code === "23505" ? "That username is already taken (usernames aren't case-sensitive)" : error.message);
+      if (error) return err(error.code === "23505" ? "That username is already taken (usernames aren't case-sensitive)" : dbMessage(error));
 
       // Deactivation removes the account permanently, so its tasks (recurring and
       // one-time alike) are removed too rather than left dangling — new occurrences
@@ -5489,7 +5567,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         .in("branch_id", branchIds)
         .eq("status", "active")
         .order("created_at", { ascending: false }));
-      if (bErr) return err(bErr.message);
+      if (bErr) return dbErr(bErr);
 
       const bookingIds = (data ?? []).map(b => b.id);
       const { data: foodBills } = await allRowsIn(bookingIds, (ids) =>
@@ -5634,7 +5712,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         const { data: unbilledOvertimeData, error: otErr } = await allRowsIn<{ student_id: string; billed_amount: number | null }>(studentIds, (ids) =>
           db.from("overtime_sessions").select("student_id, billed_amount")
             .in("student_id", ids).is("billed_at", null).eq("excluded", false));
-        if (otErr) throw new Error(otErr.message);
+        if (otErr) throw new Error(dbMessage(otErr));
         for (const o of unbilledOvertimeData ?? []) {
           overtimeDueByStudent.set(o.student_id, (overtimeDueByStudent.get(o.student_id) ?? 0) + Number(o.billed_amount ?? 0));
         }
@@ -6055,7 +6133,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       // the student with no membership at all.
       const { data: claimedRows, error: claimErr } = await db.from("memberships").update({ is_active: false })
         .eq("id", membershipId).eq("is_active", true).select("id");
-      if (claimErr) return err(claimErr.message);
+      if (claimErr) return dbErr(claimErr);
       if (!claimedRows?.length) {
         return err("This membership was already renewed or ended. Refresh the page.");
       }
@@ -6110,7 +6188,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
           await db.from("desks").update({ status: "free", seat_type: "floating", assigned_student_id: null }).eq("id", claimedNewDeskId);
         }
         await restoreOldMembership();
-        return err(mErr.message);
+        return dbErr(mErr);
       }
       // The new membership exists — only now is it safe to give up the old cabin.
       if (categoryChanged && mem.desk_id) {
@@ -6203,13 +6281,13 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       // were old overtime settled at renewal and stay settled.
       const { data: paidRows, error: paidErr } = await db.from("transactions").select("amount")
         .eq("membership_id", mem.id).eq("category", "membership");
-      if (paidErr) return err(paidErr.message, 500);
+      if (paidErr) return dbErr(paidErr, 500);
       const refund = Math.round((paidRows ?? []).reduce((sum, t: { amount: number }) => sum + Number(t.amount), 0) * 100) / 100;
 
       // Claim first (only one cancel can win), then restore — same pattern as renewal itself.
       const { data: endedRows, error: endErr } = await db.from("memberships").update({ is_active: false, fee_due: 0 })
         .eq("id", mem.id).eq("is_active", true).select("id");
-      if (endErr) return err(endErr.message);
+      if (endErr) return dbErr(endErr);
       if (!endedRows?.length) return err("This membership is no longer active. Refresh the page.");
 
       // Hold days taken during the gap pushed the NEW end date out; they belong to the old period.
@@ -6221,7 +6299,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       }).eq("id", prev.id);
       if (restoreErr) {
         await db.from("memberships").update({ is_active: true }).eq("id", mem.id);
-        return err(`Couldn't restore the previous membership: ${restoreErr.message}`, 500);
+        return err(`Couldn't restore the previous membership. ${dbMessage(restoreErr)}`, 500);
       }
 
       // Attendance / overtime / holds recorded against the new membership during the gap belong
@@ -6413,7 +6491,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       // refund/deposit/cashback below — the is_active check above is only a separate read.
       const { data: endedRows, error: endErr } = await db.from("memberships").update({ is_active: false, fee_due: 0 })
         .eq("id", membershipId).eq("is_active", true).select("id");
-      if (endErr) return err(endErr.message);
+      if (endErr) return dbErr(endErr);
       if (!endedRows?.length) return err("Membership is not active");
 
       await db.from("membership_edits").insert({
@@ -6485,7 +6563,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         // Checked: bills left marked unpaid here could be charged again with a later membership.
         const { error: foodSettleErr } = await db.from("food_bills").update({ paid: true, payment_mode: "other" })
           .in("id", s.unpaidFoodBills.map(b => b.id));
-        if (foodSettleErr) throw new Error(`Couldn't mark the unpaid food bills as settled: ${foodSettleErr.message}`);
+        if (foodSettleErr) throw new Error(`Couldn't mark the unpaid food bills as settled. ${dbMessage(foodSettleErr)}`);
       }
 
       // Credits were logged in full as payouts above; this records every owed line as income
@@ -6576,7 +6654,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       // deposit/Food Pass/cashback refunds below — the is_active check above is only a read.
       const { data: endedRows, error: endErr } = await db.from("memberships").update({ is_active: false, fee_due: 0 })
         .eq("id", membershipId).eq("is_active", true).select("id");
-      if (endErr) return err(endErr.message);
+      if (endErr) return dbErr(endErr);
       if (!endedRows?.length) return err("This membership has already ended. Refresh the page.");
 
       // Quitting while on hold would otherwise leave the hold row open forever, showing
@@ -6643,7 +6721,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         // Checked: bills left marked unpaid here could be charged again with a later membership.
         const { error: foodSettleErr } = await db.from("food_bills").update({ paid: true, payment_mode: "other" })
           .in("id", unpaidFoodBills.map(b => b.id));
-        if (foodSettleErr) throw new Error(`Couldn't mark the unpaid food bills as settled: ${foodSettleErr.message}`);
+        if (foodSettleErr) throw new Error(`Couldn't mark the unpaid food bills as settled. ${dbMessage(foodSettleErr)}`);
       }
       await recordSettlementIncome(db, {
         student_id: mem.student_id, branch_id: mem.branch_id, membership_id: membershipId, created_by_staff_id: staff.id,
@@ -6686,7 +6764,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
         branch_id: branchId, name: name.trim(), phone: phone || null, email: email || null,
         source: source || "walk_in", message: message || null, created_by_staff_id: staff.id,
       }).select("*").single();
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
       return json({ enquiry: data });
     }
 
@@ -6696,7 +6774,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       if (!enq) return err("Enquiry not found");
       if (!requireBranch(staff, enq.branch_id)) return err("Branch access denied", 403);
       const { error } = await db.from("enquiries").update({ ...fields, updated_at: new Date().toISOString() }).eq("id", id);
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
       return json({ ok: true });
     }
 
@@ -6709,7 +6787,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       if (!rows.every(r => requireBranch(staff, r.branch_id))) return err("Branch access denied", 403);
       for (let i = 0; i < ids.length; i += IN_CHUNK) {
         const { error } = await db.from("enquiries").delete().in("id", ids.slice(i, i + IN_CHUNK));
-        if (error) return err(error.message);
+        if (error) return dbErr(error);
       }
       return json({ ok: true });
     }
@@ -6720,7 +6798,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       if (!enq) return err("Enquiry not found");
       if (!requireBranch(staff, enq.branch_id)) return err("Branch access denied", 403);
       const { error } = await db.from("enquiry_activities").insert({ enquiry_id: enquiryId, type, note: note || null });
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
       return json({ ok: true });
     }
 
@@ -6742,7 +6820,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       const { error } = await db.from("enquiry_followups").insert({
         enquiry_id: enquiryId, branch_id: enq.branch_id, note: note || "Follow up", due_at: dueAt,
       });
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
       return json({ ok: true });
     }
 
@@ -6761,7 +6839,7 @@ async function handleStaffAction(db: ReturnType<typeof adminClient>, staff: Staf
       if (!fu) return err("Follow-up not found");
       if (!requireBranch(staff, fu.branch_id)) return err("Branch access denied", 403);
       const { error } = await db.from("enquiry_followups").update(fields).eq("id", id);
-      if (error) return err(error.message);
+      if (error) return dbErr(error);
       return json({ ok: true });
     }
 
