@@ -87,6 +87,19 @@ ok(sql("select count(*) from public_form_submissions where submitted_at < now() 
   "rows older than a day were cleared as the new one was written");
 ok(sql("select count(*) from public_form_submissions where ip = '203.0.113.31' and form = 'signup'") === "1",
   "the accepted sign-up was counted against its address");
+// 10 sent at the same moment with 5 slots left: the cap still holds (the security review of
+// 0445491 found a count taken before the row was written let a burst through).
+fill("203.0.113.32", 15);
+const burst = Array.from({ length: 10 }, () => rnd());
+signupPhones.push(...burst);
+const results = await Promise.all(burst.map((ph) => signup(ph, "203.0.113.32")));
+const accepted = results.filter((x) => x.status === 200).length;
+ok(accepted <= 5 && results.every((x) => x.status === 200 || x.status === 429),
+  `10 at the same moment with 5 slots left: ${accepted} accepted, the rest refused`);
+ok(Number(sql("select count(*) from public_form_submissions where ip = '203.0.113.32'")) <= 20,
+  "the address never goes past 20 for the day");
+ok(sql(`select count(*) from signup_requests where phone in (${burst.map((x) => `'${x}'`).join(",")})`) === String(accepted),
+  "only the accepted ones were saved");
 
 console.log("-- 3. staff passwords: at least 8 characters");
 const uname = `pwtest_${Date.now()}`;

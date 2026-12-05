@@ -894,20 +894,22 @@ const PUBLIC_FORM_DAILY_LIMIT = { enquiry: 5, signup: 20 } as const;
 type PublicForm = keyof typeof PUBLIC_FORM_DAILY_LIMIT;
 const dayAgo = () => new Date(Date.now() - 24 * 3600_000).toISOString();
 
-async function publicFormOverLimit(db: ReturnType<typeof adminClient>, form: PublicForm, ip: string | null): Promise<boolean> {
-  if (!ip) return false;
-  const { count, error } = await db.from("public_form_submissions")
-    .select("*", { count: "exact", head: true }).eq("form", form).eq("ip", ip).gte("submitted_at", dayAgo());
-  // Table missing (057 not applied yet) or a blip: let the form work rather than turn people away.
-  if (error) { console.error("public form limit check unavailable:", error.message); return false; }
-  return (count ?? 0) >= PUBLIC_FORM_DAILY_LIMIT[form];
-}
-
-async function recordPublicForm(db: ReturnType<typeof adminClient>, form: PublicForm, ip: string | null) {
-  if (!ip) return;
+// Takes one of the address's slots for today. The row is written first and counted after, so
+// many requests sent at the same moment cannot all pass a count taken before any of them was
+// written: the last one written always sees all the others. Over the limit, its own row is
+// removed again and false comes back. A table error (057 not applied yet, or a blip) lets the
+// form work rather than turn people away.
+async function takePublicFormSlot(db: ReturnType<typeof adminClient>, form: PublicForm, ip: string | null): Promise<boolean> {
+  if (!ip) return true;
   await db.from("public_form_submissions").delete().lt("submitted_at", dayAgo());
-  const { error } = await db.from("public_form_submissions").insert({ form, ip });
-  if (error) console.error("public form submission not recorded:", error.message);
+  const { data: slot, error } = await db.from("public_form_submissions").insert({ form, ip }).select("id").single();
+  if (error || !slot) { console.error("public form limit unavailable:", error?.message); return true; }
+  const { count, error: countErr } = await db.from("public_form_submissions")
+    .select("*", { count: "exact", head: true }).eq("form", form).eq("ip", ip).gte("submitted_at", dayAgo());
+  if (countErr) { console.error("public form limit unavailable:", countErr.message); return true; }
+  if ((count ?? 0) <= PUBLIC_FORM_DAILY_LIMIT[form]) return true;
+  await db.from("public_form_submissions").delete().eq("id", slot.id);
+  return false;
 }
 const SIGNUP_REFERRALS = ["google_search", "instagram", "word_of_mouth", "flex", "ai_platform"];
 // 32 symbols, so a random byte maps onto them without bias; no i/l/o/u to misread.
@@ -1481,16 +1483,15 @@ Deno.serve(async (req) => {
         .select("id").eq("name", resolvedBranchName).maybeSingle();
       if (branchError || !branch) return err("Invalid branch");
 
-      const ip = clientIp(req);
-      if (await publicFormOverLimit(db, "enquiry", ip)) {
-        return err("Too many enquiries have been sent from this connection today. Please call us instead.", 429);
-      }
       // The same phone already enquired at this branch today (a double click, or a bot
       // repeating itself): answer as if it worked, but don't add a second row or popup.
       // paging-ok: limit(1), only asks whether one exists
       const { data: repeat } = await db.from("enquiries").select("id")
         .eq("branch_id", branch.id).eq("phone", phone).eq("source", "website_form").gte("created_at", dayAgo()).limit(1);
       if (repeat?.length) return json({ ok: true });
+      if (!(await takePublicFormSlot(db, "enquiry", clientIp(req)))) {
+        return err("Too many enquiries have been sent from this connection today. Please call us instead.", 429);
+      }
 
       // No dedicated "package interest" column downstream — fold it into the free-text message,
       // prefixed so staff see it at a glance without losing whatever the visitor typed.
@@ -1506,7 +1507,6 @@ Deno.serve(async (req) => {
         created_by_staff_id: null,
       });
       if (insertError) return dbErr(insertError, 500);
-      await recordPublicForm(db, "enquiry", ip);
 
       // Surface it to that branch's staff the same way as any other system-generated
       // notice — tagged so useMessageAlerts gives it its own icon/title instead of an
@@ -1540,8 +1540,8 @@ Deno.serve(async (req) => {
       const ids = parseIdImages(payload);
       if ("error" in ids) return err(ids.error);
       if (!ids.front || !ids.back) return err("Please add photos of the front and back of your Aadhaar card");
-      const ip = clientIp(req);
-      if (await publicFormOverLimit(db, "signup", ip)) {
+      // Taken before the slow part (saving the photos), so the slot counts from this moment.
+      if (!(await takePublicFormSlot(db, "signup", clientIp(req)))) {
         return err("Too many sign-ups have been sent from this connection today. Please speak to the desk.", 429);
       }
 
@@ -1569,7 +1569,6 @@ Deno.serve(async (req) => {
         } catch (e) {
           return err(e instanceof Error ? e.message : "Your photos could not be saved. Please try again.", 500);
         }
-        await recordPublicForm(db, "signup", ip);
         return json({ ok: true, ref: existing.ref_code, updated: true });
       };
       const resubmitted = await updateExisting();
@@ -1600,7 +1599,6 @@ Deno.serve(async (req) => {
             branch_id: signupBranch.id, sender_staff_id: null, recipient_type: "staff",
             content: `[new_signup] ${v.name} (…${v.phone.slice(-4)}) · Ref #${ref}`,
           });
-          await recordPublicForm(db, "signup", ip);
           return json({ ok: true, ref });
         }
         if (insErr.code !== "23505") {
