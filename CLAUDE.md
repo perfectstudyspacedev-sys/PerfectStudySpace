@@ -227,8 +227,9 @@ on Supabase cloud. There are two independent deploy paths; neither triggers the 
   anon key) live in the Pages dashboard, not in the repo. Security headers come from
   `public/_headers`; keep `vercel.json` in step but Vercel is not used.
 - **Backend** (`supabase/functions/*`, `supabase/migrations/*.sql`): run, from the
-  repo root,
+  repo root of a checkout that is on the committed `main` (`git pull` first),
   ```bash
+  git pull
   VPS_HOST=deploy@84.247.184.195 bash deploy/vps-deploy.sh
   ```
   It checks the server first (changes nothing if the stack, router, secrets or
@@ -253,10 +254,74 @@ in `~/projects/pss/backend/functions.env` on the server, never in the repo. Back
 the health check and alerts are in the server's `~/ops` (kit and runbook: the
 AlpenGlow repo, `deploy/server-migration/`).
 
+**CORS (since 6 Dec 2026):** the api answers a browser only from the sites in
+`ALLOWED_ORIGINS` in `supabase/functions/api/index.ts` (the staff site and its Pages
+preview builds, `join.perfectstudyspace.in`, `perfectstudyspace.in` with and without
+`www`, `http://localhost:5173`). A new site or dev port that calls the api from a
+browser must be added there (plus a case in `tests/scale/cors.mjs`), or the browser
+blocks it.
+
 ### Supabase CLI
 
 Not used for deploys any more (see Deploy workflow). `supabase --version` is fine;
 anything that talks to the cloud project needs the user's OK first.
+
+### Rules for new api code
+
+PostgREST returns at most 1000 rows and cuts the rest off **silently**, and the
+gateway refuses a URL over 8 KB (414). So in `supabase/functions/api/index.ts`:
+
+- A read of a table that grows with the business goes through `allRows()` /
+  `fetchAllRows()` (pages past 1000 rows; needs a deterministic `.order()`), or is
+  capped (`.single()`, `.limit()`, `.range()`, a count), or is about one record.
+- An `.in()` over a list of ids that grows with the data goes through `allRowsIn()`
+  (chunks of 150 ids, each chunk paged). Never build a long `.in()` list by hand.
+- `npm run test:lint-paging` checks both; a deliberate exception carries a
+  `// paging-ok: <reason>` comment on the line above.
+- Totals for reports belong in SQL (see migrations 053 and 055), not in a loop over
+  rows in the function.
+
+### Operating the server
+
+- **Status:** `ssh deploy@84.247.184.195 '~/ops/healthcheck.sh --status'`. Alerts go to
+  srivaibhav14@gmail.com. Backups every 6 hours, gpg-encrypted, kept 14 days on the
+  server and in Cloudflare R2 (`r2:server-backups-agtt-pss`); restore only with
+  `~/ops/restore-public.sh`, never a plain `psql < dump`. A restore test runs on the
+  2nd of each month.
+- **Updates:** security updates install automatically every night at 03:30 IST; a full
+  update runs on the first Sunday of the month at 04:00 IST and reboots if needed; each
+  sends a report email. Manual full update: `ssh -t deploy@84.247.184.195 "sudo bash
+  ~/ops/update-server.sh"`.
+- **A "CORS error" in the browser** is usually not CORS: when the function crashes or
+  times out, Kong answers without CORS headers and the browser reports CORS. Read
+  Kong's log (`docker logs --since 1h pss-kong`) and the restart count
+  (`docker inspect -f '{{.RestartCount}}' pss-functions`) first; only then check
+  `ALLOWED_ORIGINS`.
+- **A full stack restart** (not the 10-second functions restart of a deploy) means
+  about 1 minute of API downtime. Do it outside opening hours, then make one warm-up
+  call: `curl -s -o /dev/null -w '%{http_code}\n' -X POST
+  https://api.perfectstudyspace.in/functions/v1/api -H 'content-type:
+  application/json' -d '{"action":"keep_warm"}'` (401 = up).
+
+### Growth rules
+
+Load-test with `npm run test:scale -- --seed large` before opening a new branch or
+adding a few hundred students at once. Act (scale the server or optimise) when any
+of these appears:
+
+- CPU often above 70% (`sar`; normal is 16-20% average, peaks near 36%);
+- `pss-functions` memory near 1 GB (about 100 MB today; its limit is 2 GB);
+- students near 5,000, or more than 10 branches;
+- 429s in the nginx log (rate 40 r/s per address in `/etc/nginx/conf.d/10-pss.conf`;
+  raise `burst=120` in `/etc/nginx/sites-enabled/api.perfectstudyspace.in`);
+- a report takes longer than 3 seconds.
+
+### Backlog (not started)
+
+- Faster login: run its independent database steps in parallel.
+- Fewer api calls per page load.
+- Faster heavy reports: a monthly revenue summary table in SQL, checked against
+  today's totals before it replaces them.
 
 ### Domain
 
@@ -266,10 +331,11 @@ memberships (plans, discounts, refunds, plan changes), bookings and sessions
 recurring routines, enquiries, food menu and food passes, revenue, cashbacks,
 payouts, messages, and multi-branch settings with capacity.
 
-`supabase/migrations/` holds **55 sequential migrations** (`001_initial.sql` →
-`055_students_page.sql`; 053-055: report totals in SQL, idempotency keys, login
+`supabase/migrations/` holds **57 sequential migrations** (`001_initial.sql` →
+`057_public_form_limits.sql`; 053-055: report totals in SQL, idempotency keys, login
 lockout, money actions as one transaction each, the Students page computed by the
-database) and encodes the real business rules — RLS
+database; 056: Aadhaar ID photos; 057: public form limits), all applied on the
+server, and encodes the real business rules — RLS
 policies, role model, billing logic. Read the relevant migration before
 changing behaviour that touches money, membership state, or access control.
 
