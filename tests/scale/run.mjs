@@ -56,6 +56,7 @@ run("4e. login lockout and worker cache (login-and-cache.mjs)", process.execPath
 run("4g. last login, emergency contact, future start date (staff-login-registration.mjs)", process.execPath, [join(here, "staff-login-registration.mjs")]);
 run("4h. Aadhaar photos: limits, who sees them, replace, never deleted (id-proofs.mjs)", process.execPath, [join(here, "id-proofs.mjs")]);
 run("4i. public form limits, staff password minimum, plain database errors (public-forms.mjs)", process.execPath, [join(here, "public-forms.mjs")]);
+run("4j. CORS: only our own sites (cors.mjs)", process.execPath, [join(here, "cors.mjs")]);
 if (hasOrig) run("4f. money actions: old steps vs one transaction, rollback, same-moment requests (money-tx.mjs)", process.execPath, [join(here, "money-tx.mjs")]);
 else console.log("\n=== 4f. money-tx.mjs skipped (needs the original api as apiorig)");
 

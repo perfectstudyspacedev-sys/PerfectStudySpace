@@ -4,10 +4,37 @@
 import { createClient } from "../_vendor/supabase-js@2.49.1.mjs";
 import { SignJWT, jwtVerify } from "../_vendor/jose@5.10.0.mjs";
 
+// CORS: only our own sites may call this api from a browser. Every response gets
+// Access-Control-Allow-Origin set to the caller's Origin when that origin is ours (in
+// serveWithCors below), and none otherwise, so the browser blocks other sites. Calls without
+// a browser (no Origin header: the server's keep-warm call, tests) are not affected.
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, idempotency-key",
 };
+const ALLOWED_ORIGINS = new Set([
+  "https://perfect-study-space.pages.dev", // staff site (Cloudflare Pages production)
+  "https://join.perfectstudyspace.in", // student sign-up link (same Pages build)
+  "https://perfectstudyspace.in", // public website: enquiry form
+  "https://www.perfectstudyspace.in",
+  "http://localhost:5173", // npm run dev
+]);
+// Cloudflare Pages preview builds of the staff site: <hash or branch>.perfect-study-space.pages.dev
+const PAGES_PREVIEW_ORIGIN = /^https:\/\/[a-z0-9-]+\.perfect-study-space\.pages\.dev$/;
+
+function corsOrigin(origin: string | null): string | null {
+  if (!origin) return null;
+  return ALLOWED_ORIGINS.has(origin) || PAGES_PREVIEW_ORIGIN.test(origin) ? origin : null;
+}
+
+function serveWithCors(handler: (req: Request) => Promise<Response>) {
+  return Deno.serve(async (req) => {
+    const res = await handler(req);
+    const origin = corsOrigin(req.headers.get("origin"));
+    if (origin) res.headers.set("Access-Control-Allow-Origin", origin);
+    res.headers.append("Vary", "Origin");
+    return res;
+  });
+}
 
 // Temporary dev-mode switch, code-level only (no UI toggle) — flip and redeploy to turn its
 // gated behaviors on/off. Currently: lets join_permanent_waitlist succeed even when the
@@ -1354,7 +1381,7 @@ async function createAlert(db: ReturnType<typeof adminClient>, studentId: string
   }
 }
 
-Deno.serve(async (req) => {
+serveWithCors(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
