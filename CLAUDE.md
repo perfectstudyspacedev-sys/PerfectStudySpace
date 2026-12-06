@@ -286,9 +286,12 @@ gateway refuses a URL over 8 KB (414). So in `supabase/functions/api/index.ts`:
 
 - **Status:** `ssh deploy@84.247.184.195 '~/ops/healthcheck.sh --status'`. Alerts go to
   srivaibhav14@gmail.com. Backups every 6 hours, gpg-encrypted, kept 14 days on the
-  server and in Cloudflare R2 (`r2:server-backups-agtt-pss`); restore only with
-  `~/ops/restore-public.sh`, never a plain `psql < dump`. A restore test runs on the
-  2nd of each month.
+  server and 20 days in Cloudflare R2 (`r2:server-backups-agtt-pss`); restore only with
+  `~/ops/restore-public.sh`, never a plain `psql < dump`, then
+  `~/ops/restore-photos.sh pss-db <backup>/pss` for the ID photos (the dumps leave the
+  photo bytes out; each photo is saved once, encrypted, in `~/backups/photos/pss` and
+  R2 `photos/`, never deleted). A restore test (photos included) runs on the 2nd of
+  each month.
 - **Updates:** security updates install automatically every night at 03:30 IST; a full
   update runs on the first Sunday of the month at 04:00 IST and reboots if needed; each
   sends a report email. Manual full update: `ssh -t deploy@84.247.184.195 "sudo bash
