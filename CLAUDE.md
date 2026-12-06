@@ -192,7 +192,7 @@ Full rules: `.claude/rules/wat.md`
 | Edge function | Deno — `supabase/functions/api/index.ts` (libraries stored in `supabase/functions/_vendor`) |
 | Deploy | Frontend: Cloudflare Pages from `main` (`public/_headers`); backend: `deploy/vps-deploy.sh` (see Deploy workflow) |
 
-Source layout: `src/pages/` (18 route-level screens), `src/components/`,
+Source layout: `src/pages/` (15 route-level screens), `src/components/`,
 `src/context/AuthContext.jsx`, `src/hooks/`, `src/lib/` (`api.js`, `devMode.js`,
 `utils.js`), `src/styles/theme.css`.
 
@@ -246,10 +246,11 @@ git. Never `git push` without explicit confirmation in that same conversation.
 Migrations are forward-only and must be safe to run twice (`IF NOT EXISTS`,
 `CREATE OR REPLACE`); a migration is never edited after it ran on the server.
 
-**Never deploy to the Supabase cloud project `ozatixapvxwrwbpdxuzt`.** It is frozen
-(its api answers 503) as the rollback base and is paused after 7 Dec 2026. Do not
-run `supabase functions deploy`, `supabase db push`, `supabase link` or any other
-write against it. Server secrets (`STAFF_JWT_SECRET`, `PUBLIC_SITE_KEY`) live only
+**The old Supabase cloud project `ozatixapvxwrwbpdxuzt` was deleted (6 Dec 2026).**
+The self-hosted server is the only backend; the rollback base is the server's backups
+(every 6 hours, with a copy in Cloudflare R2). `supabase/config.toml` still names that
+project id for the local CLI only. Do not run `supabase functions deploy`,
+`supabase db push` or `supabase link`: they no longer have anywhere to go. Server secrets (`STAFF_JWT_SECRET`, `PUBLIC_SITE_KEY`) live only
 in `~/projects/pss/backend/functions.env` on the server, never in the repo. Backups,
 the health check and alerts are in the server's `~/ops` (kit and runbook: the
 AlpenGlow repo, `deploy/server-migration/`).
@@ -357,7 +358,7 @@ numbered; an out-of-band edit to an applied migration corrupts every
 environment that already ran it. Need a schema change? Message
 database-data-engineer.
 
-`tests/**` does not exist yet — the entry reserves ownership for when it does.
+`tests/scale/` holds the scale and correctness checks behind `npm run test:scale`.
 
 Unlisted paths (`src/lib/`, `src/hooks/`, `src/context/`, `src/styles/`,
 `vite.config.js`, `vercel.json`, `package.json`) have no default owner. Claim

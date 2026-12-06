@@ -7,9 +7,10 @@ Built with the same stack and black-and-yellow UI theme as [Cue Court Coffee](..
 ## Tech Stack
 
 - **Frontend:** React 19 + Vite 6
-- **Backend:** Supabase Postgres + Edge Functions
-- **Auth:** Custom JWT staff login (owner / staff roles)
-- **Storage:** Supabase Storage (`student-photos` bucket for Aadhaar & member photos)
+- **Backend:** self-hosted Supabase stack (Postgres, PostgREST, Kong, one Deno edge
+  function `supabase/functions/api`) on our own server, `https://api.perfectstudyspace.in`
+- **Auth:** Custom JWT staff login (owner / admin / staff roles)
+- **ID photos:** stored in the database (`id_proofs`, migration 056), never deleted
 
 ## Features
 
@@ -27,40 +28,27 @@ Built with the same stack and black-and-yellow UI theme as [Cue Court Coffee](..
 
 ## Setup
 
-### 1. Supabase Project
-
-1. Create a new Supabase project
-2. Run the migration: `supabase/migrations/001_initial.sql`
-3. Create a **public** storage bucket named `student-photos`
-4. Deploy the Edge Function:
+### Local development
 
 ```bash
-supabase functions deploy api
-```
-
-5. Set Edge Function secrets:
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-   - `STAFF_JWT_SECRET` (random string)
-
-### 2. Frontend
-
-```bash
-cd perfect-study-space
-cp .env.example .env
-# Edit .env with your Supabase URL and anon key
 npm install
 npm run dev
 ```
 
-### 3. Default Login
+The frontend reads `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` and (optional)
+`VITE_SIGNUP_SITE_URL` from a `.env` file you create (never commit it). For a safe local
+backend with dummy data, run `npm run test:scale` (needs Docker; see
+`tests/scale/README.md`); it leaves a local stack on `http://127.0.0.1:8010`.
 
-| Role  | Username | Password  |
-|-------|----------|-----------|
-| Owner | `owner`  | `owner123`  |
-| Staff | `staff1` | `staff123`  |
+### Deploy
 
-**Change these passwords before production.**
+- **Website** (staff site and `join.perfectstudyspace.in`): a push to `main`;
+  Cloudflare Pages builds it.
+- **Backend** (`supabase/functions/`, `supabase/migrations/`): `git pull`, then
+  `VPS_HOST=deploy@84.247.184.195 bash deploy/vps-deploy.sh`. A push does not change
+  the server.
+
+Details, rules and server operations: `CLAUDE.md`.
 
 ## Project Structure
 
